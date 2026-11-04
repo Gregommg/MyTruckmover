@@ -3,7 +3,7 @@ import { Text, TouchableOpacity, StyleSheet, View } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { Marker } from 'react-native-maps';
 
-export const C = { bg: '#f4f6fa', card: '#fff', ink: '#1c2333', muted: '#6b7386', brand: '#ff7a00', bad: '#dc2626', ok: '#16a34a', blue: '#2563eb', line: '#e3e7ef' };
+export const C = { bg: '#111827', card: '#1f2937', ink: '#f3f4f6', muted: '#a1a9b8', brand: '#ff7a00', bad: '#ef4444', ok: '#22c55e', blue: '#60a5fa', line: '#374151' };
 
 export const Icon = ({ name, size = 20, color = C.ink, style }) => <MaterialCommunityIcons name={name} size={size} color={color} style={style} />;
 
@@ -68,7 +68,7 @@ export const s = StyleSheet.create({
   badge: { fontWeight: '800', textTransform: 'uppercase', fontSize: 12, marginBottom: 4 },
   banner: { position: 'absolute', top: 120, left: 12, right: 12, zIndex: 10, backgroundColor: C.ink, padding: 12, borderRadius: 12 },
   bannerText: { color: '#fff', fontWeight: '600' },
-  input: { borderWidth: 1, borderColor: C.line, borderRadius: 10, padding: 11, fontSize: 15, backgroundColor: '#fff', marginTop: 4, marginBottom: 8 },
+  input: { borderWidth: 1, borderColor: C.line, borderRadius: 10, padding: 11, fontSize: 15, backgroundColor: C.card, color: C.ink, marginTop: 4, marginBottom: 8 },
   label: { fontSize: 12, fontWeight: '700', color: C.ink, marginTop: 6 },
   panel: { backgroundColor: C.card, padding: 14, maxHeight: '48%', borderTopLeftRadius: 18, borderTopRightRadius: 18 },
   h1: { fontSize: 26, fontWeight: '900', color: C.ink },

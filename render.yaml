@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: mytruckmovers
+    env: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 4000
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: UPLOADS_DIR
+        value: /tmp/uploads
+      - key: ROUTING_URL
+        value: https://router.project-osrm.org
+      - key: REQUIRE_APPROVAL
+        value: "false"
+      - key: NEARBY_KM
+        value: "10"
+      - key: RETRY_MINUTES
+        value: "10"
+      - key: MAX_RETRIES
+        value: "5"

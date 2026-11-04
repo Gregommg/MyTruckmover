@@ -330,7 +330,7 @@ app.post('/api/requests/:id/pay/check', auth('user'), async (req, res) => {
   try {
     const j = await mpesa.stkQuery(r.mpesa_checkout_id);
     if (j.ResultCode === '0' || j.ResultCode === 0) {
-      db.prepare("UPDATE requests SET payment_status='paid', paid_at=datetime('now') WHERE id=?").run(r.id);
+      db.prepare("UPDATE requests SET payment_status='paid', paid_at=NOW() WHERE id=?").run(r.id);
     } else if (j.ResultCode != null) {
       db.prepare("UPDATE requests SET payment_status='failed' WHERE id=?").run(r.id);
     } // else: still pending, leave as-is
@@ -357,7 +357,7 @@ app.post('/api/payments/callback/:secret', (req, res) => {
     if (cb.ResultCode === 0) {
       const items = (cb.CallbackMetadata && cb.CallbackMetadata.Item) || [];
       const get = (name) => { const it = items.find((i) => i.Name === name); return it ? it.Value : null; };
-      db.prepare("UPDATE requests SET payment_status='paid', mpesa_receipt=?, paid_at=datetime('now') WHERE id=?")
+      db.prepare("UPDATE requests SET payment_status='paid', mpesa_receipt=?, paid_at=NOW() WHERE id=?")
         .run(get('MpesaReceiptNumber'), r.id);
     } else {
       db.prepare("UPDATE requests SET payment_status='failed' WHERE id=?").run(r.id);
@@ -410,7 +410,7 @@ app.post('/api/driver/availability', auth('driver'), (req, res) => {
 
 function saveLocation(driverId, lat, lng) {
   if (!isPt({ lat, lng })) return;
-  db.prepare("UPDATE drivers SET lat=?, lng=?, loc_at=datetime('now') WHERE user_id=?").run(lat, lng, driverId);
+  db.prepare("UPDATE drivers SET lat=?, lng=?, loc_at=NOW() WHERE user_id=?").run(lat, lng, driverId);
   // live location -> customer whose job this is, or customers considering this driver's application
   const job = db.prepare("SELECT id, user_id FROM requests WHERE driver_id=? AND status IN ('accepted','picked_up')").get(driverId);
   if (job) io.to('u:' + job.user_id).emit('driver:location', { requestId: job.id, lat, lng });
@@ -447,7 +447,7 @@ app.post('/api/requests/:id/accept', auth('driver'), (req, res) => {
     pushRequest(r.id);
     return res.json({ mode: 'accepted' });
   }
-  db.prepare('INSERT OR IGNORE INTO offers(request_id,driver_id) VALUES(?,?)').run(r.id, req.user.id);
+  db.prepare('INSERT INTO offers(request_id,driver_id) VALUES(?,?) ON CONFLICT (request_id, driver_id) DO NOTHING').run(r.id, req.user.id);
   pushRequest(r.id); // customer sees the new application + live location
   io.to('u:' + r.user_id).emit('offer:new', { requestId: r.id });
   res.json({ mode: 'applied' });

@@ -51,12 +51,12 @@ export default function App() {
     catch (e) { Alert.alert('Cannot change status', e.message); }
   };
 
-  if (!ready) return <View style={{ flex: 1, justifyContent: 'center' }}><ActivityIndicator size="large" color={C.brand} /></View>;
+  if (!ready) return <View style={{ flex: 1, justifyContent: 'center', backgroundColor: C.bg }}><ActivityIndicator size="large" color={C.brand} /></View>;
 
   if (!session) {
     return (
-      <View style={{ flex: 1 }}>
-        <StatusBar style={screen.name === 'welcome' ? 'light' : 'dark'} />
+      <View style={{ flex: 1, backgroundColor: C.bg }}>
+        <StatusBar style={screen.name === 'welcome' ? 'light' : 'light'} />
         {screen.name === 'welcome'
           ? <WelcomeScreen onGo={(mode, role) => setScreen({ name: 'auth', mode, role })} />
           : <AuthScreen onAuth={start} cfg={cfg} retryCfg={async () => setCfg(await api('/config'))}
@@ -71,8 +71,8 @@ export default function App() {
   const tabs = [['home', 'home', 'Home'], ['map', isDriver ? 'navigation-variant' : 'map-marker-path', isDriver ? 'Jobs' : 'Request'], ['history', 'history', isDriver ? 'History' : 'Trips']];
 
   return (
-    <View style={{ flex: 1 }}>
-      <StatusBar style="dark" />
+    <View style={{ flex: 1, backgroundColor: C.bg }}>
+      <StatusBar style="light" />
       <View style={pane('home')}>
         <HomeScreen session={session} focus={tab === 'home'} summary={summary} avail={avail} onAvail={changeAvail} goTab={setTab} onLogout={logout} />
       </View>
@@ -98,7 +98,7 @@ export default function App() {
 }
 
 const t = StyleSheet.create({
-  bar: { flexDirection: 'row', backgroundColor: '#fff', borderTopWidth: 1, borderTopColor: C.line, paddingBottom: 18, paddingTop: 8 },
+  bar: { flexDirection: 'row', backgroundColor: '#0b1220', borderTopWidth: 1, borderTopColor: C.line, paddingBottom: 18, paddingTop: 8 },
   item: { flex: 1, alignItems: 'center' },
   label: { fontSize: 11, fontWeight: '700', color: C.muted, marginTop: 2 },
 });
