@@ -16,7 +16,9 @@ if (usePg) {
   function normalizeQuery(sql, params = []) {
     let i = 1;
     let text = sql.replace(/\?/g, () => `$${i++}`);
-    if (/^\s*INSERT\s+/i.test(text) && !/\s+RETURNING\b/i.test(text)) text += ' RETURNING id';
+    const insertTable = text.match(/^\s*INSERT\s+INTO\s+([a-z_]+)/i);
+    if (insertTable && ['users', 'requests', 'offers'].includes(insertTable[1].toLowerCase()) &&
+        !/\s+RETURNING\b/i.test(text)) text += ' RETURNING id';
     return { text, values: params };
   }
 
@@ -57,7 +59,27 @@ if (usePg) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const result = await fn({ client, ...args });
+        const tx = {
+          prepare(sql) {
+            return {
+              get: async (...values) => {
+                const res = await client.query(normalizeQuery(sql, values));
+                return res.rows[0] || undefined;
+              },
+              all: async (...values) => {
+                const res = await client.query(normalizeQuery(sql, values));
+                return res.rows;
+              },
+              run: async (...values) => {
+                const res = await client.query(normalizeQuery(sql, values));
+                const id = res.rows[0] && res.rows[0].id != null ? res.rows[0].id : null;
+                return { changes: res.rowCount || 0, lastInsertRowid: id };
+              },
+            };
+          },
+          exec: (sql) => client.query(sql),
+        };
+        const result = await fn(tx, ...args);
         await client.query('COMMIT');
         return result;
       } catch (err) {
@@ -120,6 +142,14 @@ if (usePg) {
     mpesa_checkout_id TEXT,
     mpesa_merchant_id TEXT,
     mpesa_phone TEXT,
+    pesapal_tracking_id TEXT,
+    pesapal_reference TEXT,
+    commission_percent DOUBLE PRECISION DEFAULT 0,
+    commission_amount INTEGER DEFAULT 0,
+    driver_amount INTEGER DEFAULT 0,
+    settlement_status TEXT DEFAULT 'unpaid',
+    settled_at TIMESTAMPTZ,
+    settlement_reference TEXT,
     paid_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW()
   );
@@ -132,6 +162,11 @@ if (usePg) {
     UNIQUE (request_id, driver_id)
   );
 
+  CREATE TABLE IF NOT EXISTS platform_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL
+  );
+
   ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_code_hash TEXT;
   ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_expires BIGINT;
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS payment_status TEXT DEFAULT 'unpaid';
@@ -141,9 +176,22 @@ if (usePg) {
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS mpesa_merchant_id TEXT;
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS mpesa_phone TEXT;
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS pesapal_tracking_id TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS pesapal_reference TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS commission_percent DOUBLE PRECISION DEFAULT 0;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS commission_amount INTEGER DEFAULT 0;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_amount INTEGER DEFAULT 0;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS settlement_status TEXT DEFAULT 'unpaid';
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS settled_at TIMESTAMPTZ;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS settlement_reference TEXT;
+  UPDATE requests SET driver_amount=price,
+    settlement_status=CASE WHEN payment_status='paid' AND status='completed' THEN 'payable'
+      WHEN payment_status='paid' THEN 'held' ELSE 'unpaid' END
+    WHERE driver_amount=0 AND commission_amount=0 AND commission_percent=0 AND price>0;
   `;
 
-  pool.query(schemaSql).catch((err) => {
+  db.isPostgres = true;
+  db.ready = pool.query(schemaSql).catch((err) => {
     console.error('Neon/Postgres database init failed:', err.message);
     process.exit(1);
   });
@@ -204,6 +252,14 @@ if (usePg) {
     mpesa_checkout_id TEXT,
     mpesa_merchant_id TEXT,
     mpesa_phone TEXT,
+    pesapal_tracking_id TEXT,
+    pesapal_reference TEXT,
+    commission_percent REAL DEFAULT 0,
+    commission_amount INTEGER DEFAULT 0,
+    driver_amount INTEGER DEFAULT 0,
+    settlement_status TEXT DEFAULT 'unpaid',
+    settled_at TEXT,
+    settlement_reference TEXT,
     paid_at TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
@@ -215,6 +271,11 @@ if (usePg) {
     status TEXT DEFAULT 'pending',
     UNIQUE (request_id, driver_id)
   );
+
+  CREATE TABLE IF NOT EXISTS platform_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL
+  );
   `);
 
   addColumn('users', 'reset_code_hash TEXT');
@@ -225,7 +286,21 @@ if (usePg) {
   addColumn('requests', 'mpesa_checkout_id TEXT');
   addColumn('requests', 'mpesa_merchant_id TEXT');
   addColumn('requests', 'mpesa_phone TEXT');
+  addColumn('requests', 'pesapal_tracking_id TEXT');
+  addColumn('requests', 'pesapal_reference TEXT');
+  addColumn('requests', 'commission_percent REAL DEFAULT 0');
+  addColumn('requests', 'commission_amount INTEGER DEFAULT 0');
+  addColumn('requests', 'driver_amount INTEGER DEFAULT 0');
+  addColumn('requests', "settlement_status TEXT DEFAULT 'unpaid'");
+  addColumn('requests', 'settled_at TEXT');
+  addColumn('requests', 'settlement_reference TEXT');
   addColumn('requests', 'paid_at TEXT');
+  db.exec(`UPDATE requests SET driver_amount=price,
+    settlement_status=CASE WHEN payment_status='paid' AND status='completed' THEN 'payable'
+      WHEN payment_status='paid' THEN 'held' ELSE 'unpaid' END
+    WHERE driver_amount=0 AND commission_amount=0 AND commission_percent=0 AND price>0`);
+  db.isPostgres = false;
+  db.ready = Promise.resolve();
 }
 
 module.exports = db;

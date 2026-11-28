@@ -219,7 +219,11 @@ export default function UserScreen({ session, cfg, visible, onSummary }) {
                 </View>
               )}
 
-              {cfg.mpesaEnabled && <PayBox req={req} phone={session.user.phone} onUpdate={(patch) => setReq((r) => (r ? { ...r, ...patch } : r))} />}
+              {(cfg.mpesaEnabled || cfg.pesapalEnabled) && <PayBox
+                req={req} phone={session.user.phone}
+                mpesaEnabled={cfg.mpesaEnabled} pesapalEnabled={cfg.pesapalEnabled}
+                onUpdate={(patch) => setReq((r) => (r ? { ...r, ...patch } : r))}
+              />}
 
               {isOpen(req) ? <Btn kind="danger" icon="close" title="Cancel request" onPress={cancel} /> : <Btn icon="plus" title="Make a new request" onPress={reset} />}
             </View>
@@ -234,7 +238,7 @@ const PAY_LABEL = { unpaid: 'Not paid', pending: 'Payment pending', paid: 'Paid'
 const PAY_ICON = { unpaid: 'credit-card-outline', pending: 'progress-clock', paid: 'check-circle', failed: 'alert-circle-outline' };
 const PAY_COLOR = { unpaid: C.muted, pending: '#92400e', paid: C.ok, failed: C.bad };
 
-function PayBox({ req, phone: defaultPhone, onUpdate }) {
+function PayBox({ req, phone: defaultPhone, mpesaEnabled, pesapalEnabled, onUpdate }) {
   const [phone, setPhone] = useState(defaultPhone || '');
   const [busy, setBusy] = useState(false);
   const pollRef = useRef(null);
@@ -257,12 +261,16 @@ function PayBox({ req, phone: defaultPhone, onUpdate }) {
     return () => { if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; } };
   }, [status]);
 
-  const pay = async () => {
+  const pay = async (method) => {
     setBusy(true);
     try {
-      const r = await api(`/requests/${req.id}/pay`, { method: 'POST', body: { phone } });
-      Alert.alert('Check your phone', r.message || 'Enter your M-Pesa PIN to complete payment.');
-      onUpdate({ payment_status: 'pending' });
+      const r = await api(`/requests/${req.id}/pay`, { method: 'POST', body: { phone, method } });
+      if (r.redirectUrl) {
+        await Linking.openURL(r.redirectUrl);
+      } else {
+        Alert.alert('Check your phone', r.message || 'Enter your M-Pesa PIN to complete payment.');
+      }
+      onUpdate({ payment_status: 'pending', payment_method: method });
     } catch (e) { Alert.alert('Oops', e.message); }
     setBusy(false);
   };
@@ -279,15 +287,28 @@ function PayBox({ req, phone: defaultPhone, onUpdate }) {
       {status === 'paid' && req.mpesa_receipt && <Text style={s.muted}>Receipt: {req.mpesa_receipt}</Text>}
       {status === 'pending' && (
         <View>
-          <Text style={[s.muted, { marginTop: 6 }]}>Enter your M-Pesa PIN on your phone to finish paying.</Text>
+          <Text style={[s.muted, { marginTop: 6 }]}>
+            {req.payment_method === 'pesapal' ? 'Complete checkout in the PesaPal page, then check the payment here.' : 'Enter your M-Pesa PIN on your phone to finish paying.'}
+          </Text>
           <Btn kind="ghost" icon="refresh" title="I've paid, check now" onPress={() => check(false)} />
         </View>
       )}
       {(status === 'unpaid' || status === 'failed') && (
         <View>
-          <Text style={s.label}>M-Pesa phone number</Text>
-          <TextInput style={s.input} value={phone} onChangeText={setPhone} keyboardType="phone-pad" placeholder="07XXXXXXXX" />
-          <Btn icon="cellphone" title={busy ? 'Sending…' : 'Pay with M-Pesa'} onPress={pay} disabled={busy} />
+          {req.status !== 'accepted' ? (
+            <Text style={[s.muted, { marginTop: 6 }]}>Payment is available after a driver accepts and before pickup.</Text>
+          ) : (
+            <View>
+              {mpesaEnabled && (
+                <View>
+                  <Text style={s.label}>M-Pesa phone number</Text>
+                  <TextInput style={s.input} value={phone} onChangeText={setPhone} keyboardType="phone-pad" placeholder="07XXXXXXXX" />
+                  <Btn icon="cellphone" title={busy ? 'Sending…' : 'Pay with M-Pesa STK Push'} onPress={() => pay('mpesa')} disabled={busy} />
+                </View>
+              )}
+              {pesapalEnabled && <Btn kind="ghost" icon="bank" title={busy ? 'Opening checkout…' : 'Pay by bank/card via PesaPal'} onPress={() => pay('pesapal')} disabled={busy} />}
+            </View>
+          )}
         </View>
       )}
     </View>

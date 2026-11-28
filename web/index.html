@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MyTruckMovers</title>
   <meta name="theme-color" content="#1c2333">
+  <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
   <link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png">
   <link rel="apple-touch-icon" href="assets/icon-180.png">
@@ -13,6 +14,14 @@
 </head>
 <body>
   <div id="toast" class="toast hidden"></div>
+  <div id="installPopup" class="install-popup hidden" role="dialog" aria-modal="true" aria-labelledby="installTitle">
+    <div class="install-card">
+      <button id="closeInstallPopup" class="linkbtn install-close" aria-label="Close">Close</button>
+      <h2 id="installTitle">Install MyTruckMovers</h2>
+      <p id="installMessage">Add the app to your device for quick access.</p>
+      <button id="confirmInstall" class="btn primary hidden">Install application</button>
+    </div>
+  </div>
 
   <!-- HOME (public landing page) -->
   <section id="landing" class="landing hidden">
@@ -30,6 +39,7 @@
         <div class="hero-actions">
           <button class="btn primary big" data-go="register"><i data-i="package"></i> Request a truck</button>
           <button class="btn ghost light big" data-go="register-driver"><i data-i="truck"></i> Drive with us</button>
+          <button class="btn ghost light big" data-install-app><i data-i="download"></i> Download app</button>
         </div>
       </div>
 <!--      <div class="hero-art"><img src="assets/logo.png" alt="MyTruckMovers"></div>-->
@@ -48,7 +58,8 @@
         <div class="step"><span>3</span><p>Track the truck live until your items are delivered.</p></div>
       </div>
     </div>
-    <footer class="lfoot">MyTruckMovers</footer>
+    <footer class="lfoot">
+            <p>&copy; 2026 All rights reserved.</p>MyTruckMovers.</footer>
   </section>
 
   <!-- AUTH -->
@@ -115,11 +126,12 @@
         <button class="navtab" data-view="History"><i data-i="history"></i><span>Trips</span></button>
       </nav>
       <span id="userGreeting" class="who"></span>
+      <button class="btn small install-app-button" data-install-app><i data-i="download"></i> App</button>
       <button class="btn small logout"><i data-i="log-out"></i> Log out</button>
     </header>
 
     <div class="view page" id="userHome">
-      <h1 id="userHello"></h1>
+      <div class="userHello"><h1 id="userHello"></h1></div>
       <div id="userActiveCard" class="card"></div>
       <div class="stats">
         <div class="stat"><i data-i="check"></i><b id="uStatDone">0</b><span>Trips completed</span></div>
@@ -186,6 +198,7 @@
         <button class="navtab" data-view="History"><i data-i="history"></i><span>History</span></button>
       </nav>
       <span id="driverGreeting" class="who"></span>
+      <button class="btn small install-app-button" data-install-app><i data-i="download"></i> App</button>
       <button class="btn small logout"><i data-i="log-out"></i> Log out</button>
     </header>
 
@@ -195,7 +208,7 @@
         <h2>My status</h2>
         <div class="seg"><button class="avail-btn" data-v="offline"><i data-i="power"></i> Offline</button><button class="avail-btn" data-v="empty"><i data-i="truck"></i> Empty</button><button class="avail-btn" data-v="dropping_off"><i data-i="flag"></i> Dropping off soon</button></div>
         <p class="hint">Go online so customers can see your truck and you can receive job alerts.</p>
-      </div>
+      </div><br>
       <div id="driverJobCard" class="card"></div>
       <div class="stats">
         <div class="stat"><i data-i="check"></i><b id="dStatDone">0</b><span>Jobs completed</span></div>
@@ -249,5 +262,6 @@
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
   <script src="icons.js"></script>
   <script src="app.js"></script>
+  <script>if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/service-worker.js').catch((error) => console.error('Service worker registration failed:', error)));</script>
 </body>
 </html>

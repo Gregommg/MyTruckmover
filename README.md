@@ -1,6 +1,6 @@
 # MyTruckMovers
 
-Request a truck, get matched with a nearby driver, track it live, and pay by M-Pesa.
+Request a truck, get matched with a nearby driver, track it live, and pay by M-Pesa STK Push or PesaPal checkout.
 
 ```
 trackmovers/
@@ -49,7 +49,7 @@ Maps: Expo Go works out of the box. For a standalone Android build, add a Google
 
 - **Home page** (before login): what MyTruckMovers is, how it works, Log in / Get started.
 - **Home** (after login): greeting, your current request or job with the time remaining, stats, shortcuts, and **Change password**. Drivers set Offline / Empty / Dropping off soon here.
-- **Request** (customer) / **Jobs** (driver): the map. Customers pin pickup and destination, see the price and a driving-time preview, then follow the truck and pay. Drivers see open requests and navigate.
+- **Request** (customer) / **Jobs** (driver): the map. Customers pin pickup and destination, see the price and a driving-time preview, then follow the truck and pay before pickup. Drivers see open requests, their net trip amount, and navigate.
 - **Trips / History**: past and current requests or jobs, each with its payment status.
 
 ## Navigation map
@@ -59,27 +59,33 @@ Maps: Expo Go works out of the box. For a standalone Android build, add a Google
 - **Customer:** sees the same route from the truck to the pickup point, then to the destination, with the time remaining. Before sending a request, the map shows the trip route and estimated drive time.
 - Routes come from `GET /api/route`, which uses OSRM (free, no key). The public demo server is for testing; set `ROUTING_URL` to your own OSRM server or a compatible provider for production. If routing is unreachable the apps fall back to a straight-line estimate (marked "est.").
 
-## Paying with M-Pesa (STK Push)
+## Customer payments and driver settlements
 
-The customer taps **Pay with M-Pesa** on their active request (or a past trip), enters their phone number, and gets an STK push prompt to enter their M-Pesa PIN. Payment status (unpaid / pending / paid / failed) updates live for the customer via Socket.IO, with a manual "check now" fallback in case the callback is delayed.
+Payment is collected after a driver accepts and must be completed before the driver can mark the item as picked up. Customers can use M-Pesa STK Push or the PesaPal checkout page (bank/card/mobile methods depend on the merchant account). Provider callbacks are verified server-to-server before a trip is marked paid.
 
-1. Create an app at [developer.safaricom.co.ke](https://developer.safaricom.co.ke) and note its **Consumer Key** and **Consumer Secret**.
-2. For **Lipa na M-Pesa Online (STK Push)** you also need a **Shortcode** and **Passkey** — Safaricom provides sandbox test values in your app's dashboard; for production, apply for a paybill/till and get its passkey from Safaricom.
-3. Set in `server/.env`:
+Configure either or both payment providers in `server/.env`:
    ```
-   MPESA_ENV=sandbox              # or production
-   MPESA_SHORTCODE_TYPE=paybill   # or till
+   APP_BASE_URL=https://your-render-domain.onrender.com
+   MPESA_ENV=sandbox
+   MPESA_SHORTCODE_TYPE=paybill
    MPESA_SHORTCODE=174379
    MPESA_PASSKEY=...
    MPESA_CONSUMER_KEY=...
    MPESA_CONSUMER_SECRET=...
-   MPESA_CALLBACK_URL=https://yourdomain.com/api/payments/callback/<MPESA_CALLBACK_SECRET>
-   MPESA_CALLBACK_SECRET=some-long-random-string
+   MPESA_CALLBACK_URL=https://your-render-domain.onrender.com/api/payments/callback/<MPESA_CALLBACK_SECRET>
+   MPESA_CALLBACK_SECRET=<long-random-secret>
+   PESAPAL_ENV=sandbox
+   PESAPAL_CONSUMER_KEY=...
+   PESAPAL_CONSUMER_SECRET=...
+   CLOUDINARY_CLOUD_NAME=...
+   CLOUDINARY_API_KEY=...
+   CLOUDINARY_API_SECRET=...
    ```
-4. `MPESA_CALLBACK_URL` **must be a public HTTPS URL** Safaricom's servers can reach — this won't work on `localhost`. For local testing, tunnel it first (e.g. `ngrok http 4000`) and use the ngrok HTTPS URL. In production, use your deployed domain.
-5. Restart the server. The Pay button appears automatically once `MPESA_CONSUMER_KEY` etc. are set (the apps check `GET /api/config` → `mpesaEnabled`); leave them blank to hide it.
+`MPESA_CALLBACK_URL` and the PesaPal IPN must be public HTTPS endpoints. PesaPal registers `https://<APP_BASE_URL>/api/payments/pesapal/ipn` on first checkout unless `PESAPAL_IPN_ID` or `PESAPAL_IPN_URL` is configured. The PesaPal checkout only offers payment methods enabled for your merchant account.
 
-Sandbox test phone number: `254708374149` (any PIN is accepted; Safaricom's simulator confirms the payment automatically).
+Successful collections settle to the merchant account configured with the provider. The app does not custody funds or automatically transfer between accounts: it records a trip's commission and driver payable amount using the percentage configured at booking time. After delivery, an admin manually pays the driver by bank or M-Pesa and records the transfer reference on the Admin page. A paid but not-yet-delivered trip remains held in the admin settlement list.
+
+The Admin page is at `/admin.html`. Sign in with `ADMIN_KEY` (kept in page memory, not browser storage), set the commission percentage and base/per-km prices for each truck type, and record post-delivery payouts. Price and commission changes apply to new requests only. Keep `ADMIN_KEY` private; anyone who has it can access the admin APIs.
 
 ## Forgot / change password
 
@@ -122,13 +128,17 @@ To change the wordmark or colors, edit `assets/gen_logo.py` and re-run it (`pip 
 | Live tracking | Driver GPS to Socket.IO to the customer map, with route and ETA. Status flow: accepted, picked up, completed |
 | 10-minute retry | Server checks every 15 s; after `RETRY_MINUTES` it re-broadcasts with a wider radius, up to `MAX_RETRIES`, then marks the request expired |
 | Driver can't cancel | `POST /requests/:id/cancel` returns 403 for drivers; only the customer can cancel |
-| Pay by M-Pesa | STK Push via `POST /requests/:id/pay`; Safaricom's webhook lands on `POST /api/payments/callback/:secret`; a fallback `POST /requests/:id/pay/check` actively queries Daraja if the webhook is delayed |
+| M-Pesa / PesaPal payments | STK Push or PesaPal checkout via `POST /requests/:id/pay`; callbacks/IPN are verified with provider APIs; `POST /requests/:id/pay/check` is the fallback |
+| Admin pricing and commission | Protected `/admin.html`; settings persist in Neon/Postgres or SQLite and are snapshotted for each new trip |
+| Driver settlement | Paid trip enters payable state only after delivery; admin records the manual payout reference |
+| Truck images | Driver truck images are uploaded privately to Cloudinary when configured; documents remain private local uploads |
+| Installable web app | PWA manifest and service worker; use **Download app** on the landing page and install from a supported HTTPS browser |
 
 ## Configuration (`server/.env`)
 
 Core: `PORT`, `JWT_SECRET`, `NEARBY_KM`, `RETRY_MINUTES`, `MAX_RETRIES`, `ADMIN_KEY`, `REQUIRE_APPROVAL`, `ROUTING_URL`.
-Storage: `DB_PATH`, `UPLOADS_DIR` (see "Deploying" — point these at a persistent volume in production).
-M-Pesa: `MPESA_ENV`, `MPESA_SHORTCODE_TYPE`, `MPESA_SHORTCODE`, `MPESA_PASSKEY`, `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`, `MPESA_CALLBACK_URL`, `MPESA_CALLBACK_SECRET`.
+Storage: `DATABASE_URL` (Neon/PostgreSQL; if blank, SQLite uses `DB_PATH`), `UPLOADS_DIR`, and Cloudinary credentials for private truck images.
+Payments: M-Pesa `MPESA_*` variables, PesaPal `PESAPAL_*` variables, and `APP_BASE_URL`.
 Email: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`.
 
 ### Approving drivers (optional)
@@ -145,7 +155,7 @@ curl -H "x-admin-key: YOUR_ADMIN_KEY" http://localhost:4000/api/admin/files/<fil
 
 The server is a single Node.js process that also serves the web app — one container, no separate frontend build. A `Dockerfile`, `docker-compose.yml`, `.dockerignore` and `Procfile` are included at the project root.
 
-**The database (SQLite) and driver-document uploads must persist across restarts/redeploys.** They're stored at `DB_PATH` / `UPLOADS_DIR` (default `server/data/trackmovers.db` and `server/data/uploads`) — mount a persistent volume/disk at that path on whichever platform you use, or the data is lost on the next deploy.
+For production, set `DATABASE_URL` to your Neon connection string. If you use SQLite instead, its database and driver-document uploads must persist across restarts/redeploys; mount a persistent volume at `DB_PATH` / `UPLOADS_DIR`. Truck photos use Cloudinary when configured.
 
 A health check is available at `GET /api/health` for any platform that wants one.
 
@@ -156,7 +166,9 @@ docker compose up --build -d
 Edit the `environment:` block in `docker-compose.yml` first (or use `env_file: .env`). This works identically on a plain VPS with Docker installed.
 
 ### Render / Railway / Fly.io
-All three build directly from the included `Dockerfile` — connect the repo (or `docker deploy` for Fly), set the environment variables from `.env.example` in the platform's dashboard, and attach a persistent disk/volume mounted at `/app/server/data` (matching `DB_PATH`/`UPLOADS_DIR` in the Dockerfile). Expose port `4000`.
+The included `render.yaml` configures a Render web service and prompts for private environment values. Connect the repository, set `DATABASE_URL` to Neon, configure `APP_BASE_URL` to the service's public HTTPS origin, then enter the Cloudinary and payment-provider credentials in Render's environment settings. The Render filesystem is ephemeral; use Neon for the database and Cloudinary for truck photos. Driver documents still need private persistent storage for production retention; Render's `/tmp/uploads` is temporary.
+
+The web app is installable as a PWA from a supported browser over HTTPS. The **Download app** button opens the browser's install prompt when available; it does not produce a native Android APK or iOS package.
 
 ### Heroku (or any buildpack-based platform)
 The included `Procfile` (`web: node server/server.js`) is enough — push the repo, set the config vars, and add Node.js as the buildpack. Note: Heroku's filesystem is ephemeral, so set `DB_PATH`/`UPLOADS_DIR` to a mounted add-on volume, or migrate to a hosted Postgres if you outgrow SQLite.

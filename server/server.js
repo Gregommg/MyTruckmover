@@ -1,4 +1,5 @@
 require('dotenv').config();
+require('express-async-errors');
 const express = require('express');
 const http = require('http');
 const path = require('path');
@@ -13,8 +14,10 @@ const db = require('./db');
 const { TRUCK_TYPES, haversine, quote } = require('./pricing');
 const { getRoute } = require('./route');
 const mpesa = require('./mpesa');
+const pesapal = require('./pesapal');
 const { sendMail } = require('./mailer');
 const crypto2 = require('crypto');
+const cloudinary = require('cloudinary').v2;
 
 const PORT = +process.env.PORT || 4000;
 const SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
@@ -44,6 +47,77 @@ const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, phone: u.ph
 const getReq = (id) => db.prepare('SELECT * FROM requests WHERE id=?').get(id);
 const getDriver = (id) => db.prepare('SELECT * FROM drivers WHERE user_id=?').get(id);
 const ACTIVE = "('pending','accepted','picked_up')";
+const DEFAULT_COMMISSION_PERCENT = 10;
+
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+  secure: true,
+});
+
+const cloudinaryConfigured = () => !!(
+  process.env.CLOUDINARY_CLOUD_NAME &&
+  process.env.CLOUDINARY_API_KEY &&
+  process.env.CLOUDINARY_API_SECRET
+);
+
+async function getSetting(key) {
+  const row = await db.prepare('SELECT setting_value FROM platform_settings WHERE setting_key=?').get(key);
+  return row ? row.setting_value : null;
+}
+
+async function getTruckTypes() {
+  const raw = await getSetting('truck_pricing');
+  if (!raw) return TRUCK_TYPES;
+  const saved = JSON.parse(raw);
+  return TRUCK_TYPES.map((truck) => {
+    const price = saved[truck.id] || {};
+    return { ...truck, base: Number(price.base), perKm: Number(price.perKm) };
+  });
+}
+
+async function getCommissionPercent() {
+  const raw = await getSetting('commission_percent');
+  return raw == null ? DEFAULT_COMMISSION_PERCENT : Number(raw);
+}
+
+async function uploadTruckImage(file) {
+  if (!file) return null;
+  if (!cloudinaryConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Cloudinary is required for truck photos in production. Configure CLOUDINARY_* values.');
+    }
+    return file.filename;
+  }
+  const result = await cloudinary.uploader.upload(file.path, {
+    folder: 'mytruckmovers/truck-photos',
+    resource_type: 'image',
+    type: 'authenticated',
+  });
+  fs.unlink(file.path, () => {});
+  return `cloudinary:${result.public_id}`;
+}
+
+async function markPaymentReceived(request, receipt) {
+  await db.prepare(`UPDATE requests SET payment_status='paid', mpesa_receipt=?,
+    paid_at=CURRENT_TIMESTAMP,
+    settlement_status=CASE WHEN status='completed' THEN 'payable' ELSE 'held' END
+    WHERE id=? AND payment_status<>'paid'`).run(receipt || null, request.id);
+  const fresh = await getReq(request.id);
+  io.to('u:' + request.user_id).emit('payment:updated', {
+    requestId: request.id, status: fresh.payment_status, receipt: fresh.mpesa_receipt,
+  });
+  return fresh;
+}
+
+async function ensurePlatformSettings() {
+  const pricing = Object.fromEntries(TRUCK_TYPES.map(({ id, base, perKm }) => [id, { base, perKm }]));
+  await db.prepare(`INSERT INTO platform_settings(setting_key,setting_value) VALUES(?,?)
+    ON CONFLICT (setting_key) DO NOTHING`).run('truck_pricing', JSON.stringify(pricing));
+  await db.prepare(`INSERT INTO platform_settings(setting_key,setting_value) VALUES(?,?)
+    ON CONFLICT (setting_key) DO NOTHING`).run('commission_percent', String(DEFAULT_COMMISSION_PERCENT));
+}
 
 function driverInfo(id) {
   return db.prepare(`SELECT u.id, u.name, u.phone, d.truck_reg, d.truck_type, d.lat, d.lng
@@ -51,39 +125,50 @@ function driverInfo(id) {
 }
 
 // What each side may see. Name + phone are revealed only after acceptance.
-function view(r, role) {
+async function view(r, role) {
   const out = { ...r };
   delete out.mpesa_checkout_id; delete out.mpesa_merchant_id; // internal correlation ids only
+  delete out.commission_percent; delete out.commission_amount; delete out.settlement_reference;
   const revealed = ['accepted', 'picked_up', 'completed'].includes(r.status);
   if (role === 'user') {
     delete out.driver_id;
-    if (revealed && r.driver_id) out.driver = driverInfo(r.driver_id);
+    delete out.driver_amount;
+    delete out.settlement_status;
+    delete out.settled_at;
+    if (revealed && r.driver_id) out.driver = await driverInfo(r.driver_id);
   } else {
     delete out.user_id;
-    if (revealed) out.user = db.prepare('SELECT name, phone FROM users WHERE id=?').get(r.user_id);
+    out.customer_price = Number(r.price);
+    out.price = Number(r.driver_amount);
+    if (revealed) out.user = await db.prepare('SELECT name, phone FROM users WHERE id=?').get(r.user_id);
   }
   return out;
 }
 
-function offersFor(r) {
-  return db.prepare(`SELECT o.id AS offer_id, o.driver_id, d.truck_type, d.truck_reg, d.lat, d.lng
+async function offersFor(r) {
+  const rows = await db.prepare(`SELECT o.id AS offer_id, o.driver_id, d.truck_type, d.truck_reg, d.lat, d.lng
     FROM offers o JOIN drivers d ON d.user_id=o.driver_id
-    WHERE o.request_id=? AND o.status='pending'`).all(r.id).map((o) => ({
+    WHERE o.request_id=? AND o.status='pending'`).all(r.id);
+  return rows.map((o) => ({
     ...o,
     distance_km: o.lat == null ? null : Math.round(haversine(o.lat, o.lng, r.pickup_lat, r.pickup_lng) * 10) / 10,
   }));
 }
 
-function pushRequest(id) {
-  const r = getReq(id);
-  io.to('u:' + r.user_id).emit('request:updated', { request: view(r, 'user'), offers: r.status === 'pending' ? offersFor(r) : [] });
-  if (r.driver_id) io.to('u:' + r.driver_id).emit('request:updated', { request: view(r, 'driver') });
+async function pushRequest(id) {
+  const r = await getReq(id);
+  if (!r) return;
+  io.to('u:' + r.user_id).emit('request:updated', {
+    request: await view(r, 'user'),
+    offers: r.status === 'pending' ? await offersFor(r) : [],
+  });
+  if (r.driver_id) io.to('u:' + r.driver_id).emit('request:updated', { request: await view(r, 'driver') });
 }
 
 // Notify every online driver with a matching truck type. Only nearby ones get notify:true.
-function broadcastNew(r) {
+async function broadcastNew(r) {
   const radius = NEARBY_KM * (1 + r.retries); // widen the net on each retry
-  const drivers = db.prepare(`SELECT user_id, lat, lng FROM drivers
+  const drivers = await db.prepare(`SELECT user_id, lat, lng FROM drivers
     WHERE verified=1 AND availability IN ('empty','dropping_off') AND truck_type=?`).all(r.truck_type);
   for (const d of drivers) {
     const km = d.lat == null ? null : haversine(d.lat, d.lng, r.pickup_lat, r.pickup_lng);
@@ -96,7 +181,7 @@ function broadcastNew(r) {
 
 function driverRequestView(r, km) {
   return {
-    id: r.id, truck_type: r.truck_type, item: r.item, price: r.price, distance_km: r.distance_km,
+    id: r.id, truck_type: r.truck_type, item: r.item, price: Number(r.driver_amount), distance_km: r.distance_km,
     pickup_lat: r.pickup_lat, pickup_lng: r.pickup_lng, pickup_addr: r.pickup_addr,
     dest_lat: r.dest_lat, dest_lng: r.dest_lng, dest_addr: r.dest_addr, status: r.status,
     away_km: km == null ? null : Math.round(km * 10) / 10,
@@ -104,8 +189,20 @@ function driverRequestView(r, km) {
   };
 }
 
+function transactional(postgresWork, sqliteWork) {
+  return (...args) => db.isPostgres
+    ? db.transaction(postgresWork)(...args)
+    : db.transaction(() => sqliteWork(...args))();
+}
+
 // Atomically hand a pending request to a driver
-const assign = db.transaction((reqId, driverId) => {
+const assign = transactional(async (tx, reqId, driverId) => {
+  const ok = await tx.prepare("UPDATE requests SET driver_id=?, status='accepted' WHERE id=? AND status='pending'").run(driverId, reqId);
+  if (!ok.changes) return false;
+  await tx.prepare("UPDATE drivers SET availability='busy' WHERE user_id=?").run(driverId);
+  await tx.prepare("UPDATE offers SET status=CASE WHEN driver_id=? THEN 'accepted' ELSE 'rejected' END WHERE request_id=?").run(driverId, reqId);
+  return true;
+}, (reqId, driverId) => {
   const ok = db.prepare("UPDATE requests SET driver_id=?, status='accepted' WHERE id=? AND status='pending'").run(driverId, reqId);
   if (!ok.changes) return false;
   db.prepare("UPDATE drivers SET availability='busy' WHERE user_id=?").run(driverId);
@@ -115,17 +212,22 @@ const assign = db.transaction((reqId, driverId) => {
 
 /* -------------------------------- auth -------------------------------- */
 function auth(role) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
+    let id;
     try {
       const token = (req.get('authorization') || '').replace('Bearer ', '');
-      const { id } = jwt.verify(token, SECRET);
-      const user = db.prepare('SELECT * FROM users WHERE id=?').get(id);
+      id = jwt.verify(token, SECRET).id;
+    } catch {
+      return bad(res, 'Please log in again', 401);
+    }
+    try {
+      const user = await db.prepare('SELECT * FROM users WHERE id=?').get(id);
       if (!user) return bad(res, 'Account not found', 401);
       if (role && user.role !== role) return bad(res, `Only ${role}s can do this`, 403);
       req.user = user;
       next();
-    } catch {
-      bad(res, 'Please log in again', 401);
+    } catch (err) {
+      next(err);
     }
   };
 }
@@ -152,7 +254,7 @@ const cleanup = (files) => Object.values(files || {}).flat().forEach((f) => fs.u
 
 app.post('/api/register',
   (req, res, next) => docs(req, res, (err) => (err ? bad(res, err.message) : next())),
-  (req, res) => {
+  async (req, res, next) => {
     const { name, email, phone, password, role, truckReg, truckType } = req.body;
     const fail = (m) => { cleanup(req.files); return bad(res, m); };
     if (!name || name.trim().length < 2) return fail('Enter your full name');
@@ -160,56 +262,84 @@ app.post('/api/register',
     if (!/^\+?[0-9]{9,15}$/.test((phone || '').replace(/[\s-]/g, ''))) return fail('Enter a valid phone number');
     if (!password || password.length < 6) return fail('Password must be at least 6 characters');
     if (!['user', 'driver'].includes(role)) return fail('Choose a role');
-    if (db.prepare('SELECT 1 FROM users WHERE email=?').get(email.toLowerCase())) return fail('Email already registered');
+    if (await db.prepare('SELECT 1 FROM users WHERE email=?').get(email.toLowerCase())) return fail('Email already registered');
 
     let f = {};
     if (role === 'driver') {
       f = Object.fromEntries(Object.entries(req.files || {}).map(([k, v]) => [k, v[0].filename]));
       if (!truckReg || truckReg.trim().length < 3) return fail('Truck registration number is required');
-      if (!TRUCK_TYPES.find((t) => t.id === truckType)) return fail('Choose your truck type');
+      if (!(await getTruckTypes()).find((t) => t.id === truckType)) return fail('Choose your truck type');
       if (!f.idPdf) return fail('ID (PDF) is required');
       if (!f.passportPdf) return fail('Passport photo (PDF) is required');
       if (!f.truckPhoto) return fail('Clear front photo of the truck with plate number is required');
     } else cleanup(req.files);
 
     const hash = bcrypt.hashSync(password, 10);
-    const create = db.transaction(() => {
-      const { lastInsertRowid: id } = db.prepare('INSERT INTO users(name,email,phone,password_hash,role) VALUES(?,?,?,?,?)')
-        .run(name.trim(), email.toLowerCase(), phone.replace(/[\s-]/g, ''), hash, role);
+    try {
       if (role === 'driver') {
-        db.prepare('INSERT INTO drivers(user_id,truck_reg,truck_type,id_pdf,passport_pdf,truck_photo,verified) VALUES(?,?,?,?,?,?,?)')
-          .run(id, truckReg.trim().toUpperCase(), truckType, f.idPdf, f.passportPdf, f.truckPhoto, REQUIRE_APPROVAL ? 0 : 1);
+        f.truckPhoto = await uploadTruckImage(req.files.truckPhoto[0]);
       }
-      return id;
-    });
-    const id = create();
-    const user = db.prepare('SELECT * FROM users WHERE id=?').get(id);
-    res.json({ token: sign(user), user: publicUser(user) });
+      const create = transactional(async (tx) => {
+        const { lastInsertRowid: id } = await tx.prepare('INSERT INTO users(name,email,phone,password_hash,role) VALUES(?,?,?,?,?)')
+          .run(name.trim(), email.toLowerCase(), phone.replace(/[\s-]/g, ''), hash, role);
+        if (role === 'driver') {
+          await tx.prepare('INSERT INTO drivers(user_id,truck_reg,truck_type,id_pdf,passport_pdf,truck_photo,verified) VALUES(?,?,?,?,?,?,?)')
+            .run(id, truckReg.trim().toUpperCase(), truckType, f.idPdf, f.passportPdf, f.truckPhoto, REQUIRE_APPROVAL ? 0 : 1);
+        }
+        return id;
+      }, () => {
+        const { lastInsertRowid: id } = db.prepare('INSERT INTO users(name,email,phone,password_hash,role) VALUES(?,?,?,?,?)')
+          .run(name.trim(), email.toLowerCase(), phone.replace(/[\s-]/g, ''), hash, role);
+        if (role === 'driver') {
+          db.prepare('INSERT INTO drivers(user_id,truck_reg,truck_type,id_pdf,passport_pdf,truck_photo,verified) VALUES(?,?,?,?,?,?,?)')
+            .run(id, truckReg.trim().toUpperCase(), truckType, f.idPdf, f.passportPdf, f.truckPhoto, REQUIRE_APPROVAL ? 0 : 1);
+        }
+        return id;
+      });
+      const id = await create();
+      const user = await db.prepare('SELECT * FROM users WHERE id=?').get(id);
+      res.json({ token: sign(user), user: publicUser(user) });
+    } catch (err) {
+      cleanup(req.files);
+      next(err);
+    }
   });
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', async (req, res, next) => {
   const { email, password } = req.body;
-  const u = db.prepare('SELECT * FROM users WHERE email=?').get((email || '').toLowerCase());
+  try {
+  const u = await db.prepare('SELECT * FROM users WHERE email=?').get((email || '').toLowerCase());
   if (!u || !bcrypt.compareSync(password || '', u.password_hash)) return bad(res, 'Wrong email or password', 401);
   res.json({ token: sign(u), user: publicUser(u) });
+  } catch (err) { next(err); }
 });
 
-app.get('/api/me', auth(), (req, res) => {
+app.get('/api/me', auth(), async (req, res) => {
   const out = { user: publicUser(req.user) };
   if (req.user.role === 'driver') {
-    const d = getDriver(req.user.id);
+    const d = await getDriver(req.user.id);
     out.driver = { truck_reg: d.truck_reg, truck_type: d.truck_type, availability: d.availability, verified: !!d.verified };
   }
   res.json(out);
 });
 
-app.get('/api/config', (req, res) => res.json({ truckTypes: TRUCK_TYPES, nearbyKm: NEARBY_KM, retryMinutes: RETRY_MS / 60000, mpesaEnabled: mpesa.configured() }));
+app.get('/api/config', async (req, res, next) => {
+  try {
+    res.json({
+      truckTypes: await getTruckTypes(),
+      nearbyKm: NEARBY_KM,
+      retryMinutes: RETRY_MS / 60000,
+      mpesaEnabled: mpesa.configured(),
+      pesapalEnabled: pesapal.configured(),
+    });
+  } catch (err) { next(err); }
+});
 
-app.post('/api/account/change-password', auth(), (req, res) => {
+app.post('/api/account/change-password', auth(), async (req, res) => {
   const { currentPassword, newPassword } = req.body;
   if (!bcrypt.compareSync(currentPassword || '', req.user.password_hash)) return bad(res, 'Current password is incorrect', 401);
   if (!newPassword || newPassword.length < 6) return bad(res, 'New password must be at least 6 characters');
-  db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(newPassword, 10), req.user.id);
+  await db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(newPassword, 10), req.user.id);
   res.json({ ok: true });
 });
 
@@ -219,35 +349,36 @@ const forgotThrottle = new Map();
 app.post('/api/auth/forgot-password', async (req, res) => {
   const email = (req.body.email || '').toLowerCase().trim();
   const generic = { ok: true, message: "If that email is registered, we've sent a reset code." };
-  const u = db.prepare('SELECT * FROM users WHERE email=?').get(email);
+  const u = await db.prepare('SELECT * FROM users WHERE email=?').get(email);
   if (u) {
     const last = forgotThrottle.get(email) || 0;
     if (Date.now() - last < 60000) return res.json(generic);
     forgotThrottle.set(email, Date.now());
     const code = String(Math.floor(100000 + Math.random() * 900000));
     const hash = crypto2.createHash('sha256').update(code).digest('hex');
-    db.prepare('UPDATE users SET reset_code_hash=?, reset_expires=? WHERE id=?').run(hash, Date.now() + 15 * 60 * 1000, u.id);
+    await db.prepare('UPDATE users SET reset_code_hash=?, reset_expires=? WHERE id=?').run(hash, Date.now() + 15 * 60 * 1000, u.id);
     sendMail({ to: u.email, subject: 'Your MyTruckMovers password reset code',
       text: `Your password reset code is ${code}. It expires in 15 minutes.\n\nIf you didn't request this, you can ignore this email.` }).catch(() => {});
   }
   res.json(generic);
 });
 
-app.post('/api/auth/reset-password', (req, res) => {
+app.post('/api/auth/reset-password', async (req, res) => {
   const { email, code, newPassword } = req.body;
   if (!newPassword || newPassword.length < 6) return bad(res, 'Password must be at least 6 characters');
-  const u = db.prepare('SELECT * FROM users WHERE email=?').get((email || '').toLowerCase().trim());
+  const u = await db.prepare('SELECT * FROM users WHERE email=?').get((email || '').toLowerCase().trim());
   if (!u || !u.reset_code_hash || !u.reset_expires || Date.now() > u.reset_expires) return bad(res, 'That code is invalid or has expired', 400);
   const hash = crypto2.createHash('sha256').update(String(code || '')).digest('hex');
   if (hash !== u.reset_code_hash) return bad(res, 'That code is invalid or has expired', 400);
-  db.prepare('UPDATE users SET password_hash=?, reset_code_hash=NULL, reset_expires=NULL WHERE id=?').run(bcrypt.hashSync(newPassword, 10), u.id);
+  await db.prepare('UPDATE users SET password_hash=?, reset_code_hash=NULL, reset_expires=NULL WHERE id=?').run(bcrypt.hashSync(newPassword, 10), u.id);
   res.json({ ok: true });
 });
 
-app.post('/api/quote', auth(), (req, res) => {
+app.post('/api/quote', auth(), async (req, res) => {
   const { truckType, pickup, dest } = req.body;
-  if (!TRUCK_TYPES.find((t) => t.id === truckType) || !isPt(pickup) || !isPt(dest)) return bad(res, 'Invalid quote request');
-  res.json(quote(truckType, pickup.lat, pickup.lng, dest.lat, dest.lng));
+  const truckTypes = await getTruckTypes();
+  if (!truckTypes.find((t) => t.id === truckType) || !isPt(pickup) || !isPt(dest)) return bad(res, 'Invalid quote request');
+  res.json(quote(truckType, pickup.lat, pickup.lng, dest.lat, dest.lng, truckTypes));
 });
 
 // Driving route + time remaining between two points (used by both apps)
@@ -261,230 +392,417 @@ app.get('/api/route', auth(), async (req, res) => {
 
 /* ------------------------------ customers ------------------------------ */
 // Trucks around (no personal info)
-app.get('/api/trucks/nearby', auth(), (req, res) => {
+app.get('/api/trucks/nearby', auth(), async (req, res) => {
   const lat = +req.query.lat, lng = +req.query.lng, type = req.query.type;
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return bad(res, 'lat/lng required');
-  const rows = db.prepare(`SELECT user_id AS id, truck_type, availability, lat, lng FROM drivers
+  const rows = await db.prepare(`SELECT user_id AS id, truck_type, availability, lat, lng FROM drivers
     WHERE verified=1 AND availability IN ('empty','dropping_off') AND lat IS NOT NULL`).all();
   res.json(rows.filter((d) => (!type || d.truck_type === type) && haversine(lat, lng, d.lat, d.lng) <= 30));
 });
 
-app.post('/api/requests', auth('user'), (req, res) => {
+app.post('/api/requests', auth('user'), async (req, res) => {
   const { truckType, item, pickup, dest } = req.body;
-  if (!TRUCK_TYPES.find((t) => t.id === truckType)) return bad(res, 'Choose a truck type');
+  const truckTypes = await getTruckTypes();
+  if (!truckTypes.find((t) => t.id === truckType)) return bad(res, 'Choose a truck type');
   if (!isPt(pickup)) return bad(res, 'Set the pickup location');
   if (!isPt(dest)) return bad(res, 'Pin the destination on the map');
-  if (db.prepare(`SELECT 1 FROM requests WHERE user_id=? AND status IN ${ACTIVE}`).get(req.user.id))
+  if (await db.prepare(`SELECT 1 FROM requests WHERE user_id=? AND status IN ${ACTIVE}`).get(req.user.id))
     return bad(res, 'You already have an active request', 409);
-  const q = quote(truckType, pickup.lat, pickup.lng, dest.lat, dest.lng);
-  const { lastInsertRowid } = db.prepare(`INSERT INTO requests
-    (user_id,truck_type,item,pickup_lat,pickup_lng,pickup_addr,dest_lat,dest_lng,dest_addr,distance_km,price,expires_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, truckType, (item || '').slice(0, 300),
+  const q = quote(truckType, pickup.lat, pickup.lng, dest.lat, dest.lng, truckTypes);
+  const commissionPercent = await getCommissionPercent();
+  const commissionAmount = Math.round(q.price * commissionPercent / 100);
+  const driverAmount = q.price - commissionAmount;
+  const { lastInsertRowid } = await db.prepare(`INSERT INTO requests
+    (user_id,truck_type,item,pickup_lat,pickup_lng,pickup_addr,dest_lat,dest_lng,dest_addr,distance_km,price,expires_at,commission_percent,commission_amount,driver_amount)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(req.user.id, truckType, (item || '').slice(0, 300),
     pickup.lat, pickup.lng, (pickup.addr || '').slice(0, 200), dest.lat, dest.lng, (dest.addr || '').slice(0, 200),
-    q.distanceKm, q.price, Date.now() + RETRY_MS);
-  const r = getReq(lastInsertRowid);
-  broadcastNew(r);
-  res.json({ request: view(r, 'user'), offers: [] });
+    q.distanceKm, q.price, Date.now() + RETRY_MS, commissionPercent, commissionAmount, driverAmount);
+  const r = await getReq(lastInsertRowid);
+  await broadcastNew(r);
+  res.json({ request: await view(r, 'user'), offers: [] });
 });
 
 // Latest request for the user (any status) / the driver's current job
-app.get('/api/requests/active', auth(), (req, res) => {
+app.get('/api/requests/active', auth(), async (req, res) => {
   if (req.user.role === 'user') {
-    const r = db.prepare('SELECT * FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 1').get(req.user.id);
+    const r = await db.prepare('SELECT * FROM requests WHERE user_id=? ORDER BY id DESC LIMIT 1').get(req.user.id);
     if (!r) return res.json({ request: null });
-    return res.json({ request: view(r, 'user'), offers: r.status === 'pending' ? offersFor(r) : [] });
+    return res.json({ request: await view(r, 'user'), offers: r.status === 'pending' ? await offersFor(r) : [] });
   }
-  const r = db.prepare("SELECT * FROM requests WHERE driver_id=? AND status IN ('accepted','picked_up') ORDER BY id DESC LIMIT 1").get(req.user.id);
-  res.json({ request: r ? view(r, 'driver') : null });
+  const r = await db.prepare("SELECT * FROM requests WHERE driver_id=? AND status IN ('accepted','picked_up') ORDER BY id DESC LIMIT 1").get(req.user.id);
+  res.json({ request: r ? await view(r, 'driver') : null });
 });
 
 // Trip history: customer's requests or driver's jobs
-app.get('/api/requests/history', auth(), (req, res) => {
+app.get('/api/requests/history', auth(), async (req, res) => {
   const isUser = req.user.role === 'user';
-  const rows = db.prepare(`SELECT * FROM requests WHERE ${isUser ? 'user_id' : 'driver_id'}=? ORDER BY id DESC LIMIT 50`).all(req.user.id);
-  res.json(rows.map((r) => view(r, req.user.role)));
+  const rows = await db.prepare(`SELECT * FROM requests WHERE ${isUser ? 'user_id' : 'driver_id'}=? ORDER BY id DESC LIMIT 50`).all(req.user.id);
+  res.json(await Promise.all(rows.map((r) => view(r, req.user.role))));
 });
 
-/* ------------------------------ payments (M-Pesa) ------------------------------ */
-// Customer pays for a request. Works while it's open, and after it's completed.
+/* ------------------------------ payments ------------------------------ */
 app.post('/api/requests/:id/pay', auth('user'), async (req, res) => {
-  const r = getReq(req.params.id);
+  const r = await getReq(req.params.id);
   if (!r || r.user_id !== req.user.id) return bad(res, 'Request not found', 404);
-  if (r.payment_status === 'paid') return bad(res, 'This trip is already paid for', 409);
-  if (!mpesa.configured()) return bad(res, 'M-Pesa payment is not set up on this server yet', 503);
-  try {
-    const phone = req.body.phone || req.user.phone;
-    const out = await mpesa.stkPush({ phone, amount: r.price, accountRef: `TM${r.id}`, desc: 'MyTruckMovers trip' });
-    db.prepare(`UPDATE requests SET payment_status='pending', payment_method='mpesa',
-      mpesa_checkout_id=?, mpesa_merchant_id=?, mpesa_phone=? WHERE id=?`).run(out.checkoutRequestId, out.merchantRequestId, out.phone, r.id);
+  if (r.status !== 'accepted') return bad(res, 'Payment is available after a driver accepts and before pickup', 409);
+  const method = req.body.method || 'mpesa';
+  if (!['mpesa', 'pesapal'].includes(method)) return bad(res, 'Choose M-Pesa or PesaPal checkout');
+  if (method === 'mpesa' && !mpesa.configured()) return bad(res, 'M-Pesa payment is not set up on this server yet', 503);
+  if (method === 'pesapal' && !pesapal.configured()) return bad(res, 'PesaPal is not configured on this server yet', 503);
+  const lock = await db.prepare(`UPDATE requests SET payment_status='pending', payment_method=?,
+    mpesa_checkout_id=NULL, mpesa_merchant_id=NULL, mpesa_phone=NULL,
+    pesapal_tracking_id=NULL, pesapal_reference=NULL
+    WHERE id=? AND user_id=? AND status='accepted' AND payment_status IN ('unpaid','failed')`)
+    .run(method, r.id, req.user.id);
+  if (!lock.changes) return bad(res, 'A payment is already in progress or this trip is no longer payable', 409);
+  const failPayment = async (error) => {
+    await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending' AND payment_method=?")
+      .run(r.id, method);
+    return bad(res, error.message);
+  };
+  if (method === 'mpesa') {
+    let out;
+    try {
+      const phone = req.body.phone || req.user.phone;
+      out = await mpesa.stkPush({ phone, amount: r.price, accountRef: `TM${r.id}`, desc: 'MyTruckMovers trip' });
+    } catch (error) {
+      return failPayment(error);
+    }
+    await db.prepare(`UPDATE requests SET mpesa_checkout_id=?, mpesa_merchant_id=?, mpesa_phone=? WHERE id=?`)
+      .run(out.checkoutRequestId, out.merchantRequestId, out.phone, r.id);
     io.to('u:' + r.user_id).emit('payment:updated', { requestId: r.id, status: 'pending' });
-    res.json({ ok: true, message: out.customerMessage || 'Enter your M-Pesa PIN on your phone to complete payment.' });
-  } catch (e) { bad(res, e.message); }
-});
-
-// Fallback for when the STK callback is delayed or was missed (common on sandbox/NAT setups).
-app.post('/api/requests/:id/pay/check', auth('user'), async (req, res) => {
-  const r = getReq(req.params.id);
-  if (!r || r.user_id !== req.user.id) return bad(res, 'Request not found', 404);
-  if (!r.mpesa_checkout_id || r.payment_status !== 'pending') return res.json({ status: r.payment_status });
+    return res.json({ ok: true, message: out.customerMessage || 'Enter your M-Pesa PIN on your phone to complete payment.' });
+  }
+  const reference = `TM-${r.id}-${Date.now()}`;
+  await db.prepare('UPDATE requests SET pesapal_reference=? WHERE id=?').run(reference, r.id);
+  let out;
   try {
-    const j = await mpesa.stkQuery(r.mpesa_checkout_id);
-    if (j.ResultCode === '0' || j.ResultCode === 0) {
-      db.prepare("UPDATE requests SET payment_status='paid', paid_at=NOW() WHERE id=?").run(r.id);
-    } else if (j.ResultCode != null) {
-      db.prepare("UPDATE requests SET payment_status='failed' WHERE id=?").run(r.id);
-    } // else: still pending, leave as-is
-    const fresh = getReq(r.id);
-    io.to('u:' + r.user_id).emit('payment:updated', { requestId: r.id, status: fresh.payment_status, receipt: fresh.mpesa_receipt });
-    res.json({ status: fresh.payment_status });
+    out = await pesapal.submitOrder({
+      reference, amount: r.price, description: `MyTruckMovers trip ${r.id}`,
+      customer: req.user, requestId: r.id,
+    });
+  } catch (error) {
+    return failPayment(error);
+  }
+  await db.prepare('UPDATE requests SET pesapal_tracking_id=? WHERE id=?').run(out.trackingId, r.id);
+  io.to('u:' + r.user_id).emit('payment:updated', { requestId: r.id, status: 'pending' });
+  return res.json({ ok: true, redirectUrl: out.redirectUrl });
+});
+
+app.post('/api/requests/:id/pay/check', auth('user'), async (req, res) => {
+  const r = await getReq(req.params.id);
+  if (!r || r.user_id !== req.user.id) return bad(res, 'Request not found', 404);
+  if (r.payment_status !== 'pending') return res.json({ status: r.payment_status });
+  try {
+    if (r.payment_method === 'mpesa' && r.mpesa_checkout_id) {
+      const result = await mpesa.stkQuery(r.mpesa_checkout_id);
+      if (String(result.ResultCode) === '0') {
+        await markPaymentReceived(r, null);
+      } else if (result.ResultCode != null) {
+        await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(r.id);
+      }
+    } else if (r.payment_method === 'pesapal' && r.pesapal_tracking_id) {
+      await updatePesapalPayment(r, r.pesapal_tracking_id);
+    }
+    const fresh = await getReq(r.id);
+    return res.json({ status: fresh.payment_status });
   } catch (e) { bad(res, e.message); }
 });
 
-app.get('/api/requests/:id/payment', auth('user'), (req, res) => {
-  const r = getReq(req.params.id);
+app.get('/api/requests/:id/payment', auth('user'), async (req, res) => {
+  const r = await getReq(req.params.id);
   if (!r || r.user_id !== req.user.id) return bad(res, 'Request not found', 404);
   res.json({ status: r.payment_status, receipt: r.mpesa_receipt, paidAt: r.paid_at });
 });
 
-// Safaricom's webhook. The random path segment stands in for a shared secret since
-// Daraja can't send custom auth headers; keep MPESA_CALLBACK_SECRET private.
-app.post('/api/payments/callback/:secret', (req, res) => {
+async function updatePesapalPayment(request, trackingId) {
+  const result = await pesapal.transactionStatus(trackingId);
+  const providerStatus = String(result.payment_status_description || '').toLowerCase();
+  if (providerStatus === 'completed' || Number(result.status_code) === 1) {
+    const amountMatches = Math.round(Number(result.amount)) === Number(request.price);
+    const currencyMatches = result.currency === 'KES';
+    const referenceMatches = result.merchant_reference === request.pesapal_reference;
+    if (!amountMatches || !currencyMatches || !referenceMatches) {
+      throw new Error('PesaPal payment details did not match this trip');
+    }
+    return markPaymentReceived(request, result.confirmation_code || null);
+  }
+  if (['failed', 'reversed', 'invalid'].includes(providerStatus) ||
+      [0, 2, 3].includes(Number(result.status_code))) {
+    await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(request.id);
+  }
+  return getReq(request.id);
+}
+
+app.get('/api/payments/pesapal/ipn', async (req, res) => {
+  const trackingId = req.query.OrderTrackingId;
+  const reference = req.query.OrderMerchantReference;
+  try {
+    if (trackingId && reference) {
+      const r = await db.prepare('SELECT * FROM requests WHERE pesapal_reference=? AND pesapal_tracking_id=?')
+        .get(reference, trackingId);
+      if (r) await updatePesapalPayment(r, trackingId);
+    }
+    res.json({
+      orderNotificationType: 'IPNCHANGE',
+      orderTrackingId: trackingId || '',
+      orderMerchantReference: reference || '',
+      status: 200,
+    });
+  } catch (err) {
+    console.error('PesaPal IPN verification failed:', err.message);
+    res.status(500).json({ status: 500 });
+  }
+});
+
+app.post('/api/payments/callback/:secret', async (req, res) => {
   if (req.params.secret !== (process.env.MPESA_CALLBACK_SECRET || '')) return res.status(404).json({});
   const cb = req.body && req.body.Body && req.body.Body.stkCallback;
   if (!cb) return res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
-  const r = db.prepare('SELECT * FROM requests WHERE mpesa_checkout_id=?').get(cb.CheckoutRequestID);
+  const r = await db.prepare('SELECT * FROM requests WHERE mpesa_checkout_id=?').get(cb.CheckoutRequestID);
   if (r) {
-    if (cb.ResultCode === 0) {
+    if (String(cb.ResultCode) === '0') {
       const items = (cb.CallbackMetadata && cb.CallbackMetadata.Item) || [];
       const get = (name) => { const it = items.find((i) => i.Name === name); return it ? it.Value : null; };
-      db.prepare("UPDATE requests SET payment_status='paid', mpesa_receipt=?, paid_at=NOW() WHERE id=?")
-        .run(get('MpesaReceiptNumber'), r.id);
+      if (Math.round(Number(get('Amount'))) !== Number(r.price)) {
+        console.error(`M-Pesa callback amount did not match request ${r.id}`);
+      } else {
+        await markPaymentReceived(r, get('MpesaReceiptNumber'));
+      }
     } else {
-      db.prepare("UPDATE requests SET payment_status='failed' WHERE id=?").run(r.id);
+      await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(r.id);
     }
-    const fresh = getReq(r.id);
-    io.to('u:' + r.user_id).emit('payment:updated', { requestId: r.id, status: fresh.payment_status, receipt: fresh.mpesa_receipt });
   }
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
 });
 
-app.post('/api/requests/:id/offers/:offerId/accept', auth('user'), (req, res) => {
-  const r = getReq(req.params.id);
+app.post('/api/requests/:id/offers/:offerId/accept', auth('user'), async (req, res) => {
+  const r = await getReq(req.params.id);
   if (!r || r.user_id !== req.user.id) return bad(res, 'Request not found', 404);
   if (r.status !== 'pending') return bad(res, 'This request is no longer open', 409);
-  const offer = db.prepare("SELECT * FROM offers WHERE id=? AND request_id=? AND status='pending'").get(req.params.offerId, r.id);
+  const offer = await db.prepare("SELECT * FROM offers WHERE id=? AND request_id=? AND status='pending'").get(req.params.offerId, r.id);
   if (!offer) return bad(res, 'Offer not found', 404);
-  const d = getDriver(offer.driver_id);
+  const d = await getDriver(offer.driver_id);
   if (!d || !['empty', 'dropping_off'].includes(d.availability)) return bad(res, 'That driver is no longer available', 409);
-  if (!assign(r.id, offer.driver_id)) return bad(res, 'This request is no longer open', 409);
+  if (!await assign(r.id, offer.driver_id)) return bad(res, 'This request is no longer open', 409);
   io.to('drivers').emit('request:removed', { id: r.id });
-  pushRequest(r.id);
+  await pushRequest(r.id);
   res.json({ ok: true });
 });
 
 // The customer may cancel at any time; drivers may not.
-app.post('/api/requests/:id/cancel', auth(), (req, res) => {
+app.post('/api/requests/:id/cancel', auth(), async (req, res) => {
   if (req.user.role === 'driver')
     return bad(res, 'Drivers cannot cancel an accepted job. Only the customer can cancel it.', 403);
-  const r = getReq(req.params.id);
+  const r = await getReq(req.params.id);
   if (!r || r.user_id !== req.user.id) return bad(res, 'Request not found', 404);
   if (!['pending', 'accepted', 'picked_up'].includes(r.status)) return bad(res, 'Request already closed', 409);
-  db.prepare("UPDATE requests SET status='cancelled' WHERE id=?").run(r.id);
-  db.prepare("UPDATE offers SET status='rejected' WHERE request_id=? AND status='pending'").run(r.id);
-  if (r.driver_id) db.prepare("UPDATE drivers SET availability='empty' WHERE user_id=?").run(r.driver_id);
+  await db.prepare("UPDATE requests SET status='cancelled' WHERE id=?").run(r.id);
+  await db.prepare("UPDATE offers SET status='rejected' WHERE request_id=? AND status='pending'").run(r.id);
+  if (r.driver_id) await db.prepare("UPDATE drivers SET availability='empty' WHERE user_id=?").run(r.driver_id);
   io.to('drivers').emit('request:removed', { id: r.id });
-  pushRequest(r.id);
+  await pushRequest(r.id);
   res.json({ ok: true });
 });
 
 /* ------------------------------- drivers ------------------------------- */
-app.post('/api/driver/availability', auth('driver'), (req, res) => {
+app.post('/api/driver/availability', auth('driver'), async (req, res) => {
   const { availability } = req.body;
-  const d = getDriver(req.user.id);
+  const d = await getDriver(req.user.id);
   if (!['offline', 'empty', 'dropping_off'].includes(availability)) return bad(res, 'Invalid status');
   if (!d.verified) return bad(res, 'Your documents are still being verified', 403);
   if (d.availability === 'busy') return bad(res, 'Finish your current job first', 409);
-  db.prepare('UPDATE drivers SET availability=? WHERE user_id=?').run(availability, req.user.id);
+  await db.prepare('UPDATE drivers SET availability=? WHERE user_id=?').run(availability, req.user.id);
   res.json({ availability });
 });
 
-function saveLocation(driverId, lat, lng) {
+async function saveLocation(driverId, lat, lng) {
   if (!isPt({ lat, lng })) return;
-  db.prepare("UPDATE drivers SET lat=?, lng=?, loc_at=NOW() WHERE user_id=?").run(lat, lng, driverId);
+  await db.prepare("UPDATE drivers SET lat=?, lng=?, loc_at=CURRENT_TIMESTAMP WHERE user_id=?").run(lat, lng, driverId);
   // live location -> customer whose job this is, or customers considering this driver's application
-  const job = db.prepare("SELECT id, user_id FROM requests WHERE driver_id=? AND status IN ('accepted','picked_up')").get(driverId);
+  const job = await db.prepare("SELECT id, user_id FROM requests WHERE driver_id=? AND status IN ('accepted','picked_up')").get(driverId);
   if (job) io.to('u:' + job.user_id).emit('driver:location', { requestId: job.id, lat, lng });
-  db.prepare(`SELECT r.user_id, r.id FROM offers o JOIN requests r ON r.id=o.request_id
-    WHERE o.driver_id=? AND o.status='pending' AND r.status='pending'`).all(driverId)
+  (await db.prepare(`SELECT r.user_id, r.id FROM offers o JOIN requests r ON r.id=o.request_id
+    WHERE o.driver_id=? AND o.status='pending' AND r.status='pending'`).all(driverId))
     .forEach((x) => io.to('u:' + x.user_id).emit('offer:location', { requestId: x.id, driverId, lat, lng }));
 }
-app.post('/api/driver/location', auth('driver'), (req, res) => { saveLocation(req.user.id, +req.body.lat, +req.body.lng); res.json({ ok: true }); });
+app.post('/api/driver/location', auth('driver'), async (req, res) => { await saveLocation(req.user.id, +req.body.lat, +req.body.lng); res.json({ ok: true }); });
 
 // Open requests for this driver's truck type, all distances (far ones can be applied for)
-app.get('/api/driver/requests', auth('driver'), (req, res) => {
-  const d = getDriver(req.user.id);
-  const rows = db.prepare("SELECT * FROM requests WHERE status='pending' AND truck_type=? ORDER BY id DESC").all(d.truck_type);
-  res.json(rows.map((r) => {
+app.get('/api/driver/requests', auth('driver'), async (req, res) => {
+  const d = await getDriver(req.user.id);
+  const rows = await db.prepare("SELECT * FROM requests WHERE status='pending' AND truck_type=? ORDER BY id DESC").all(d.truck_type);
+  const result = await Promise.all(rows.map(async (r) => {
     const km = d.lat == null ? null : haversine(d.lat, d.lng, r.pickup_lat, r.pickup_lng);
     const v = driverRequestView(r, km);
-    v.applied = !!db.prepare('SELECT 1 FROM offers WHERE request_id=? AND driver_id=?').get(r.id, req.user.id);
+    v.applied = !!(await db.prepare('SELECT 1 FROM offers WHERE request_id=? AND driver_id=?').get(r.id, req.user.id));
     return v;
   }));
+  res.json(result);
 });
 
 // Nearby -> accepted immediately. Far away -> becomes an application the customer must approve.
-app.post('/api/requests/:id/accept', auth('driver'), (req, res) => {
-  const d = getDriver(req.user.id);
-  const r = getReq(req.params.id);
+app.post('/api/requests/:id/accept', auth('driver'), async (req, res) => {
+  const d = await getDriver(req.user.id);
+  const r = await getReq(req.params.id);
   if (!r || r.status !== 'pending') return bad(res, 'This request is no longer open', 409);
   if (!['empty', 'dropping_off'].includes(d.availability)) return bad(res, 'Set yourself as Empty or Dropping off first', 409);
   if (d.truck_type !== r.truck_type) return bad(res, 'This request needs a different truck type', 403);
   if (d.lat == null) return bad(res, 'Turn on location so the customer can see where you are', 400);
   const km = haversine(d.lat, d.lng, r.pickup_lat, r.pickup_lng);
   if (km <= NEARBY_KM) {
-    if (!assign(r.id, req.user.id)) return bad(res, 'Another driver got this job first', 409);
+    if (!await assign(r.id, req.user.id)) return bad(res, 'Another driver got this job first', 409);
     io.to('drivers').emit('request:removed', { id: r.id });
-    pushRequest(r.id);
+    await pushRequest(r.id);
     return res.json({ mode: 'accepted' });
   }
-  db.prepare('INSERT INTO offers(request_id,driver_id) VALUES(?,?) ON CONFLICT (request_id, driver_id) DO NOTHING').run(r.id, req.user.id);
-  pushRequest(r.id); // customer sees the new application + live location
+  await db.prepare('INSERT INTO offers(request_id,driver_id) VALUES(?,?) ON CONFLICT (request_id, driver_id) DO NOTHING').run(r.id, req.user.id);
+  await pushRequest(r.id); // customer sees the new application + live location
   io.to('u:' + r.user_id).emit('offer:new', { requestId: r.id });
   res.json({ mode: 'applied' });
 });
 
-function step(from, to, after) {
-  return (req, res) => {
-    const r = getReq(req.params.id);
+function step(from, to) {
+  return async (req, res) => {
+    const r = await getReq(req.params.id);
     if (!r || r.driver_id !== req.user.id) return bad(res, 'Job not found', 404);
     if (r.status !== from) return bad(res, `Job is ${r.status}`, 409);
-    db.prepare('UPDATE requests SET status=? WHERE id=?').run(to, r.id);
-    if (after) after(r);
-    pushRequest(r.id);
+    if (to === 'picked_up' && r.payment_status !== 'paid') return bad(res, 'Customer payment is required before pickup', 409);
+    const updated = to === 'picked_up'
+      ? await db.prepare("UPDATE requests SET status=? WHERE id=? AND driver_id=? AND status=? AND payment_status='paid'")
+        .run(to, r.id, req.user.id, from)
+      : await db.prepare('UPDATE requests SET status=? WHERE id=? AND driver_id=? AND status=?')
+        .run(to, r.id, req.user.id, from);
+    if (!updated.changes) return bad(res, 'Job status changed. Refresh and try again.', 409);
+    await pushRequest(r.id);
     res.json({ ok: true });
   };
 }
 app.post('/api/requests/:id/pickup', auth('driver'), step('accepted', 'picked_up'));
-app.post('/api/requests/:id/complete', auth('driver'),
-  step('picked_up', 'completed', (r) => db.prepare("UPDATE drivers SET availability='empty' WHERE user_id=?").run(r.driver_id)));
+app.post('/api/requests/:id/complete', auth('driver'), async (req, res) => {
+  const r = await getReq(req.params.id);
+  if (!r || r.driver_id !== req.user.id) return bad(res, 'Job not found', 404);
+  if (r.status !== 'picked_up') return bad(res, `Job is ${r.status}`, 409);
+  const complete = transactional(async (tx) => {
+    const updated = await tx.prepare(`UPDATE requests SET status='completed',
+      settlement_status=CASE WHEN payment_status='paid' THEN 'payable' ELSE 'unpaid' END
+      WHERE id=? AND driver_id=? AND status='picked_up'`).run(r.id, req.user.id);
+    if (!updated.changes) return false;
+    await tx.prepare("UPDATE drivers SET availability='empty' WHERE user_id=?").run(req.user.id);
+    return true;
+  }, () => {
+    const updated = db.prepare(`UPDATE requests SET status='completed',
+      settlement_status=CASE WHEN payment_status='paid' THEN 'payable' ELSE 'unpaid' END
+      WHERE id=? AND driver_id=? AND status='picked_up'`).run(r.id, req.user.id);
+    if (!updated.changes) return false;
+    db.prepare("UPDATE drivers SET availability='empty' WHERE user_id=?").run(req.user.id);
+    return true;
+  });
+  if (!await complete()) return bad(res, 'Job status changed. Refresh and try again.', 409);
+  await pushRequest(r.id);
+  res.json({ ok: true });
+});
 
 /* -------------------------------- admin -------------------------------- */
 const admin = (req, res, next) =>
   process.env.ADMIN_KEY && req.get('x-admin-key') === process.env.ADMIN_KEY ? next() : bad(res, 'Unauthorized', 401);
-app.get('/api/admin/drivers', admin, (req, res) => res.json(db.prepare(
-  `SELECT u.id,u.name,u.email,u.phone,d.truck_reg,d.truck_type,d.verified,d.id_pdf,d.passport_pdf,d.truck_photo
-   FROM users u JOIN drivers d ON d.user_id=u.id ORDER BY u.id DESC`).all()));
-app.post('/api/admin/drivers/:id/approve', admin, (req, res) => {
-  db.prepare('UPDATE drivers SET verified=1 WHERE user_id=?').run(req.params.id);
+app.get('/api/admin/settings', admin, async (req, res) => {
+  res.json({ commissionPercent: await getCommissionPercent(), truckTypes: await getTruckTypes() });
+});
+app.put('/api/admin/settings', admin, async (req, res) => {
+  const commissionPercent = Number(req.body.commissionPercent);
+  const incoming = req.body.truckTypes;
+  if (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100) {
+    return bad(res, 'Commission must be between 0 and 100 percent');
+  }
+  if (!Array.isArray(incoming) || incoming.length !== TRUCK_TYPES.length) {
+    return bad(res, 'Include prices for each truck type');
+  }
+  const pricing = {};
+  for (const truck of TRUCK_TYPES) {
+    const updated = incoming.find((item) => item.id === truck.id);
+    if (!updated || !Number.isInteger(Number(updated.base)) || Number(updated.base) < 0 ||
+        !Number.isInteger(Number(updated.perKm)) || Number(updated.perKm) < 1) {
+      return bad(res, `Enter valid base and per-km prices for ${truck.label}`);
+    }
+    pricing[truck.id] = { base: Number(updated.base), perKm: Number(updated.perKm) };
+  }
+  const save = transactional(async (tx) => {
+    await tx.prepare(`INSERT INTO platform_settings(setting_key,setting_value) VALUES(?,?)
+      ON CONFLICT (setting_key) DO UPDATE SET setting_value=excluded.setting_value`)
+      .run('commission_percent', String(commissionPercent));
+    await tx.prepare(`INSERT INTO platform_settings(setting_key,setting_value) VALUES(?,?)
+      ON CONFLICT (setting_key) DO UPDATE SET setting_value=excluded.setting_value`)
+      .run('truck_pricing', JSON.stringify(pricing));
+  }, () => {
+    db.prepare(`INSERT INTO platform_settings(setting_key,setting_value) VALUES(?,?)
+      ON CONFLICT (setting_key) DO UPDATE SET setting_value=excluded.setting_value`)
+      .run('commission_percent', String(commissionPercent));
+    db.prepare(`INSERT INTO platform_settings(setting_key,setting_value) VALUES(?,?)
+      ON CONFLICT (setting_key) DO UPDATE SET setting_value=excluded.setting_value`)
+      .run('truck_pricing', JSON.stringify(pricing));
+  });
+  await save();
+  res.json({ commissionPercent, truckTypes: await getTruckTypes() });
+});
+app.get('/api/admin/settlements', admin, async (req, res) => {
+  const rows = await db.prepare(`SELECT r.id, r.status, r.payment_method, r.payment_status, r.price,
+    r.commission_percent, r.commission_amount, r.driver_amount, r.settlement_status,
+    r.settled_at, r.settlement_reference, r.created_at, u.name AS driver_name, u.phone AS driver_phone
+    FROM requests r LEFT JOIN users u ON u.id=r.driver_id
+    WHERE r.payment_status='paid'
+    ORDER BY r.id DESC LIMIT 100`).all();
+  const totals = await db.prepare(`SELECT
+    COALESCE(SUM(CASE WHEN payment_status='paid' AND status<>'completed' THEN price ELSE 0 END),0) AS held_amount,
+    COALESCE(SUM(CASE WHEN payment_status='paid' AND status='completed' AND settlement_status='payable' THEN driver_amount ELSE 0 END),0) AS driver_payable,
+    COALESCE(SUM(CASE WHEN payment_status='paid' AND status='completed' THEN commission_amount ELSE 0 END),0) AS commission_earned
+    FROM requests`).get();
+  res.json({ rows, totals });
+});
+app.post('/api/admin/settlements/:id/paid', admin, async (req, res) => {
+  const reference = String(req.body.reference || '').trim().slice(0, 100);
+  if (!reference) return bad(res, 'Enter the payout receipt or reference');
+  const result = await db.prepare(`UPDATE requests SET settlement_status='paid', settled_at=CURRENT_TIMESTAMP,
+    settlement_reference=? WHERE id=? AND status='completed' AND payment_status='paid' AND settlement_status='payable'`)
+    .run(reference, req.params.id);
+  if (!result.changes) return bad(res, 'This trip is not currently payable', 409);
   res.json({ ok: true });
 });
-app.get('/api/admin/files/:name', admin, (req, res) => res.sendFile(path.join(UPLOADS, path.basename(req.params.name))));
+app.get('/api/admin/drivers', admin, async (req, res) => res.json(await db.prepare(
+  `SELECT u.id,u.name,u.email,u.phone,d.truck_reg,d.truck_type,d.verified,d.id_pdf,d.passport_pdf,d.truck_photo
+   FROM users u JOIN drivers d ON d.user_id=u.id ORDER BY u.id DESC`).all()));
+app.post('/api/admin/drivers/:id/approve', admin, async (req, res) => {
+  await db.prepare('UPDATE drivers SET verified=1 WHERE user_id=?').run(req.params.id);
+  res.json({ ok: true });
+});
+app.get('/api/admin/drivers/:id/truck-photo', admin, async (req, res) => {
+  const driver = await db.prepare('SELECT truck_photo FROM drivers WHERE user_id=?').get(req.params.id);
+  if (!driver) return bad(res, 'Driver not found', 404);
+  if (driver.truck_photo.startsWith('cloudinary:')) {
+    return res.redirect(cloudinary.url(driver.truck_photo.slice('cloudinary:'.length), {
+      resource_type: 'image', type: 'authenticated', secure: true, sign_url: true,
+    }));
+  }
+  return res.sendFile(path.join(UPLOADS, path.basename(driver.truck_photo)));
+});
+app.get('/api/admin/files/:name', admin, async (req, res, next) => {
+  const rawName = String(req.params.name);
+  if (rawName.startsWith('cloudinary:')) {
+    const publicId = rawName.slice('cloudinary:'.length);
+    return res.redirect(cloudinary.url(publicId, {
+      resource_type: 'image', type: 'authenticated', secure: true, sign_url: true,
+      expires_at: Math.floor(Date.now() / 1000) + 60,
+    }));
+  }
+  const name = path.basename(rawName);
+  res.sendFile(path.join(UPLOADS, name), (err) => { if (err) next(err); });
+});
 
 /* ------------------------------- realtime ------------------------------- */
-io.use((socket, next) => {
+io.use(async (socket, next) => {
   try {
     const { id } = jwt.verify(socket.handshake.auth.token, SECRET);
-    socket.user = db.prepare('SELECT id, role FROM users WHERE id=?').get(id);
+    socket.user = await db.prepare('SELECT id, role FROM users WHERE id=?').get(id);
     socket.user ? next() : next(new Error('unauthorized'));
   } catch { next(new Error('unauthorized')); }
 });
@@ -492,25 +810,32 @@ io.on('connection', (socket) => {
   socket.join('u:' + socket.user.id);
   if (socket.user.role === 'driver') {
     socket.join('drivers');
-    socket.on('driver:location', ({ lat, lng }) => saveLocation(socket.user.id, +lat, +lng));
+    socket.on('driver:location', ({ lat, lng }) => {
+      saveLocation(socket.user.id, +lat, +lng).catch((err) => console.error('Driver location update failed:', err.message));
+    });
   }
 });
 
 /* -------------------------- retry unaccepted requests -------------------------- */
-setInterval(() => {
+setInterval(async () => {
   const now = Date.now();
-  for (const r of db.prepare("SELECT * FROM requests WHERE status='pending' AND expires_at<=?").all(now)) {
-    if (r.retries >= MAX_RETRIES) {
-      db.prepare("UPDATE requests SET status='expired' WHERE id=?").run(r.id);
-      db.prepare("UPDATE offers SET status='rejected' WHERE request_id=? AND status='pending'").run(r.id);
-      io.to('drivers').emit('request:removed', { id: r.id });
-    } else {
-      db.prepare('UPDATE requests SET retries=retries+1, expires_at=? WHERE id=?').run(now + RETRY_MS, r.id);
-      broadcastNew(getReq(r.id));
+  try {
+    for (const r of await db.prepare("SELECT * FROM requests WHERE status='pending' AND expires_at<=?").all(now)) {
+      if (r.retries >= MAX_RETRIES) {
+        await db.prepare("UPDATE requests SET status='expired' WHERE id=?").run(r.id);
+        await db.prepare("UPDATE offers SET status='rejected' WHERE request_id=? AND status='pending'").run(r.id);
+        io.to('drivers').emit('request:removed', { id: r.id });
+      } else {
+        await db.prepare('UPDATE requests SET retries=retries+1, expires_at=? WHERE id=?').run(now + RETRY_MS, r.id);
+        await broadcastNew(await getReq(r.id));
+      }
+      await pushRequest(r.id);
     }
-    pushRequest(r.id);
-  }
+  } catch (err) { console.error('Request retry processing failed:', err.message); }
 }, 15 * 1000);
 
 app.use((err, req, res, next) => { console.error(err); bad(res, 'Server error', 500); });
-server.listen(PORT, () => console.log(`MyTruckMovers running on http://localhost:${PORT}`));
+db.ready
+  .then(ensurePlatformSettings)
+  .then(() => server.listen(PORT, () => console.log(`MyTruckMovers running on http://localhost:${PORT}`)))
+  .catch((err) => { console.error('Server startup failed:', err.message); process.exit(1); });

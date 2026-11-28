@@ -3,9 +3,8 @@ services:
     name: mytruckmovers
     env: node
     plan: free
-    rootDir: server
-    buildCommand: npm install
-    startCommand: npm start
+    buildCommand: cd server && npm ci
+    startCommand: cd server && npm start
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
@@ -19,6 +18,8 @@ services:
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      - key: APP_BASE_URL
+        sync: false
       - key: UPLOADS_DIR
         value: /tmp/uploads
       - key: ROUTING_URL
@@ -31,3 +32,31 @@ services:
         value: "10"
       - key: MAX_RETRIES
         value: "5"
+      - key: MPESA_ENV
+        value: sandbox
+      - key: MPESA_SHORTCODE_TYPE
+        value: paybill
+      - key: MPESA_SHORTCODE
+        sync: false
+      - key: MPESA_PASSKEY
+        sync: false
+      - key: MPESA_CONSUMER_KEY
+        sync: false
+      - key: MPESA_CONSUMER_SECRET
+        sync: false
+      - key: MPESA_CALLBACK_SECRET
+        generateValue: true
+      - key: PESAPAL_ENV
+        value: sandbox
+      - key: PESAPAL_CONSUMER_KEY
+        sync: false
+      - key: PESAPAL_CONSUMER_SECRET
+        sync: false
+      - key: PESAPAL_IPN_ID
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false

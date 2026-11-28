@@ -5,7 +5,11 @@ const SHORTCODE = process.env.MPESA_SHORTCODE || '';
 const PASSKEY = process.env.MPESA_PASSKEY || '';
 const CONSUMER_KEY = process.env.MPESA_CONSUMER_KEY || '';
 const CONSUMER_SECRET = process.env.MPESA_CONSUMER_SECRET || '';
-const CALLBACK_URL = process.env.MPESA_CALLBACK_URL || '';
+const CALLBACK_SECRET = process.env.MPESA_CALLBACK_SECRET || '';
+const CALLBACK_URL = process.env.MPESA_CALLBACK_URL ||
+  (process.env.APP_BASE_URL && CALLBACK_SECRET
+    ? `${process.env.APP_BASE_URL.replace(/\/+$/, '')}/api/payments/callback/${CALLBACK_SECRET}`
+    : '');
 const TXN_TYPE = process.env.MPESA_SHORTCODE_TYPE === 'till' ? 'CustomerBuyGoodsOnline' : 'CustomerPayBillOnline';
 
 const configured = () => !!(SHORTCODE && PASSKEY && CONSUMER_KEY && CONSUMER_SECRET && CALLBACK_URL);

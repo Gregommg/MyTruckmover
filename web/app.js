@@ -31,6 +31,49 @@ function toast(msg, isErr = false) {
 const SCREENS = ['landing', 'auth', 'userApp', 'driverApp'];
 const show = (id) => SCREENS.forEach((x) => $('#' + x).classList.toggle('hidden', x !== id));
 
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+});
+
+function openInstallPopup() {
+  const popup = $('#installPopup');
+  const message = $('#installMessage');
+  const install = $('#confirmInstall');
+  const installed = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  install.classList.toggle('hidden', !deferredInstallPrompt);
+  if (installed) {
+    message.textContent = 'MyTruckMovers is already installed on this device.';
+    install.classList.add('hidden');
+  } else if (deferredInstallPrompt) {
+    message.textContent = 'Install MyTruckMovers on your device for quick access from your home screen.';
+  } else if (/iphone|ipad|ipod/i.test(navigator.userAgent)) {
+    message.textContent = 'To install, tap the Share button in Safari, then choose “Add to Home Screen”.';
+  } else {
+    message.textContent = 'Use your browser menu and choose “Install app” or “Add to Home screen”. The install option is available on supported browsers over HTTPS.';
+  }
+  popup.classList.remove('hidden');
+}
+
+document.querySelectorAll('[data-install-app]').forEach((button) => { button.onclick = openInstallPopup; });
+$('#closeInstallPopup').onclick = () => $('#installPopup').classList.add('hidden');
+$('#installPopup').onclick = (event) => {
+  if (event.target === $('#installPopup')) $('#installPopup').classList.add('hidden');
+};
+$('#confirmInstall').onclick = async () => {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  const result = await deferredInstallPrompt.userChoice;
+  if (result.outcome === 'accepted') $('#installPopup').classList.add('hidden');
+  deferredInstallPrompt = null;
+};
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  $('#installPopup').classList.add('hidden');
+  toast('MyTruckMovers is installed.');
+});
+
 /* ------------------------------ formatting ------------------------------ */
 const fmtDist = (m) => (m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} m` : `${(m / 1000).toFixed(1)} km`);
 function fmtMin(sec) {
@@ -281,6 +324,10 @@ async function boot() {
     me = d.user; driverInfo = d.driver;
   } catch { localStorage.removeItem('tm_token'); token = null; return show('landing'); }
   APP = me.role;
+  const paymentResult = new URLSearchParams(location.search).get('payment');
+  if (paymentResult === 'pesapal') toast('Returned from checkout. Checking payment status…');
+  if (paymentResult === 'cancelled') toast('Checkout was cancelled. You can try again.');
+  if (paymentResult) history.replaceState({}, '', location.pathname);
   socket = io({ auth: { token } });
   show(APP + 'App');
   document.querySelectorAll(`#${APP}App .navtab`).forEach((b) => (b.onclick = () => setView(b.dataset.view)));
@@ -507,7 +554,7 @@ let payPoll = null;
 
 function renderPayBox(r) {
   const el = $('#payBox');
-  if (!cfg.mpesaEnabled) return el.classList.add('hidden');
+  if (!cfg.mpesaEnabled && !cfg.pesapalEnabled) return el.classList.add('hidden');
   el.classList.remove('hidden');
   const status = r.payment_status || 'unpaid';
   const badge = `<span class="pay-status ${status}">${ic(PAY_ICON[status])} ${PAY_LABEL[status]}</span>`;
@@ -519,25 +566,40 @@ function renderPayBox(r) {
   }
   if (status === 'pending') {
     el.innerHTML = `<div class="row">${badge}<span class="muted">${money(r.price)}</span></div>
-      <p class="hint">Enter your M-Pesa PIN on your phone to finish paying.</p>
+      <p class="hint">${r.payment_method === 'pesapal' ? 'Complete checkout on PesaPal, then check the payment here.' : 'Enter your M-Pesa PIN on your phone to finish paying.'}</p>
       <button class="btn ghost" id="payCheckBtn">${ic('refresh-cw')} I've paid, check now</button>`;
     $('#payCheckBtn').onclick = () => checkPayment(r.id);
     if (!payPoll) payPoll = setInterval(() => checkPayment(r.id, true), 5000);
     return;
   }
   clearInterval(payPoll); payPoll = null;
+  const methods = [];
+  if (cfg.mpesaEnabled) {
+    methods.push(`<label class="muted" style="font-weight:600">M-Pesa phone number</label>
+      <input id="payPhone" type="tel" value="${esc(me.phone || '')}" placeholder="07XXXXXXXX">
+      <button class="btn primary" id="payMpesaBtn">${ic('smartphone')} Pay with M-Pesa STK Push</button>`);
+  }
+  if (cfg.pesapalEnabled) {
+    methods.push(`<button class="btn ghost" id="payPesapalBtn">${ic('bank')} Pay by bank/card via PesaPal</button>`);
+  }
   el.innerHTML = `<div class="row">${badge}<span class="muted">${money(r.price)}</span></div>
-    <label class="muted" style="font-weight:600">M-Pesa phone number</label>
-    <input id="payPhone" type="tel" value="${esc(me.phone || '')}" placeholder="07XXXXXXXX">
-    <button class="btn primary" id="payNowBtn">${ic('smartphone')} Pay with M-Pesa</button>`;
-  $('#payNowBtn').onclick = () => sendPayment(r.id);
+    ${r.status === 'accepted' ? methods.join('') : '<p class="hint">Payment is available after a driver accepts and before pickup.</p>'}`;
+  if (cfg.mpesaEnabled && $('#payMpesaBtn')) $('#payMpesaBtn').onclick = () => sendPayment(r.id, 'mpesa');
+  if (cfg.pesapalEnabled && $('#payPesapalBtn')) $('#payPesapalBtn').onclick = () => sendPayment(r.id, 'pesapal');
 }
 
-async function sendPayment(id) {
-  const btn = $('#payNowBtn');
+async function sendPayment(id, method) {
+  const btn = method === 'mpesa' ? $('#payMpesaBtn') : $('#payPesapalBtn');
   btn.disabled = true;
   try {
-    const r = await api(`/requests/${id}/pay`, { method: 'POST', body: { phone: $('#payPhone').value } });
+    const r = await api(`/requests/${id}/pay`, {
+      method: 'POST',
+      body: { method, phone: method === 'mpesa' ? $('#payPhone').value : undefined },
+    });
+    if (r.redirectUrl) {
+      window.location.assign(r.redirectUrl);
+      return;
+    }
     toast(r.message || 'Check your phone to complete payment.');
   } catch (e) { toast(e.message, true); btn.disabled = false; }
 }

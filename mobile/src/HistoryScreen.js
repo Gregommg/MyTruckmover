@@ -27,7 +27,7 @@ export default function HistoryScreen({ role, cfg, focus }) {
             <Text style={s.muted}>{r.pickup_addr || 'Pinned location'} to {r.dest_addr || 'Pinned location'}</Text>
             <View style={s.row}>
               <Text style={s.muted}>{when(r.created_at)}</Text>
-              {cfg.mpesaEnabled && pay && (
+              {(cfg.mpesaEnabled || cfg.pesapalEnabled) && pay && (
                 <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                   <Icon name={PAY_ICON[pay]} size={14} color={PAY_COLOR[pay]} />
                   <Text style={{ color: PAY_COLOR[pay], fontWeight: '700', fontSize: 12, marginLeft: 4 }}>{PAY_LABEL[pay]}</Text>
