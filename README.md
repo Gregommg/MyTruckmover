@@ -131,13 +131,13 @@ To change the wordmark or colors, edit `assets/gen_logo.py` and re-run it (`pip 
 | M-Pesa / PesaPal payments | STK Push or PesaPal checkout via `POST /requests/:id/pay`; callbacks/IPN are verified with provider APIs; `POST /requests/:id/pay/check` is the fallback |
 | Admin pricing and commission | Protected `/admin.html`; settings persist in Neon/Postgres or SQLite and are snapshotted for each new trip |
 | Driver settlement | Paid trip enters payable state only after delivery; admin records the manual payout reference |
-| Truck images | Driver truck images are uploaded privately to Cloudinary when configured; documents remain private local uploads |
+| Driver uploads | Truck images and ID/passport PDFs are stored as private authenticated Cloudinary assets when configured |
 | Installable web app | PWA manifest and service worker; use **Download app** on the landing page and install from a supported HTTPS browser |
 
 ## Configuration (`server/.env`)
 
 Core: `PORT`, `JWT_SECRET`, `NEARBY_KM`, `RETRY_MINUTES`, `MAX_RETRIES`, `ADMIN_KEY`, `REQUIRE_APPROVAL`, `ROUTING_URL`.
-Storage: `DATABASE_URL` (Neon/PostgreSQL; if blank, SQLite uses `DB_PATH`), `UPLOADS_DIR`, and Cloudinary credentials for private truck images.
+Storage: `DATABASE_URL` (Neon/PostgreSQL; if blank, SQLite uses `DB_PATH`), `UPLOADS_DIR`, and Cloudinary credentials for private truck images and driver PDFs.
 Payments: M-Pesa `MPESA_*` variables, PesaPal `PESAPAL_*` variables, and `APP_BASE_URL`.
 Email: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`.
 
@@ -155,7 +155,7 @@ curl -H "x-admin-key: YOUR_ADMIN_KEY" http://localhost:4000/api/admin/files/<fil
 
 The server is a single Node.js process that also serves the web app — one container, no separate frontend build. A `Dockerfile`, `docker-compose.yml`, `.dockerignore` and `Procfile` are included at the project root.
 
-For production, set `DATABASE_URL` to your Neon connection string. If you use SQLite instead, its database and driver-document uploads must persist across restarts/redeploys; mount a persistent volume at `DB_PATH` / `UPLOADS_DIR`. Truck photos use Cloudinary when configured.
+For production, set `DATABASE_URL` to your Neon connection string. Driver truck photos and ID/passport PDFs use authenticated Cloudinary storage when configured. PDF download links are issued only through the admin-protected API and expire after one minute. Local development may use `UPLOADS_DIR` when Cloudinary is not configured; production requires Cloudinary so driver files persist across redeploys.
 
 A health check is available at `GET /api/health` for any platform that wants one.
 
@@ -166,7 +166,7 @@ docker compose up --build -d
 Edit the `environment:` block in `docker-compose.yml` first (or use `env_file: .env`). This works identically on a plain VPS with Docker installed.
 
 ### Render / Railway / Fly.io
-The included `render.yaml` configures a Render web service and prompts for private environment values. Connect the repository, set `DATABASE_URL` to Neon, configure `APP_BASE_URL` to the service's public HTTPS origin, then enter the Cloudinary and payment-provider credentials in Render's environment settings. The Render filesystem is ephemeral; use Neon for the database and Cloudinary for truck photos. Driver documents still need private persistent storage for production retention; Render's `/tmp/uploads` is temporary.
+The included `render.yaml` configures a Render web service and prompts for private environment values. Connect the repository, set `DATABASE_URL` to Neon, configure `APP_BASE_URL` to the service's public HTTPS origin, then enter the Cloudinary and payment-provider credentials in Render's environment settings. The Render filesystem is ephemeral; use Neon for the database and Cloudinary for private truck photos and driver PDFs. `UPLOADS_DIR=/tmp/uploads` is temporary upload staging only.
 
 The web app is installable as a PWA from a supported browser over HTTPS. The **Download app** button opens the browser's install prompt when available; it does not produce a native Android APK or iOS package.
 

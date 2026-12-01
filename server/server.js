@@ -17,7 +17,7 @@ const mpesa = require('./mpesa');
 const pesapal = require('./pesapal');
 const { sendMail } = require('./mailer');
 const crypto2 = require('crypto');
-const cloudinary = require('cloudinary').v2;
+const fileStorage = require('./file-storage');
 
 const PORT = +process.env.PORT || 4000;
 const SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
@@ -49,19 +49,6 @@ const getDriver = (id) => db.prepare('SELECT * FROM drivers WHERE user_id=?').ge
 const ACTIVE = "('pending','accepted','picked_up')";
 const DEFAULT_COMMISSION_PERCENT = 10;
 
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-  secure: true,
-});
-
-const cloudinaryConfigured = () => !!(
-  process.env.CLOUDINARY_CLOUD_NAME &&
-  process.env.CLOUDINARY_API_KEY &&
-  process.env.CLOUDINARY_API_SECRET
-);
-
 async function getSetting(key) {
   const row = await db.prepare('SELECT setting_value FROM platform_settings WHERE setting_key=?').get(key);
   return row ? row.setting_value : null;
@@ -80,23 +67,6 @@ async function getTruckTypes() {
 async function getCommissionPercent() {
   const raw = await getSetting('commission_percent');
   return raw == null ? DEFAULT_COMMISSION_PERCENT : Number(raw);
-}
-
-async function uploadTruckImage(file) {
-  if (!file) return null;
-  if (!cloudinaryConfigured()) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('Cloudinary is required for truck photos in production. Configure CLOUDINARY_* values.');
-    }
-    return file.filename;
-  }
-  const result = await cloudinary.uploader.upload(file.path, {
-    folder: 'mytruckmovers/truck-photos',
-    resource_type: 'image',
-    type: 'authenticated',
-  });
-  fs.unlink(file.path, () => {});
-  return `cloudinary:${result.public_id}`;
 }
 
 async function markPaymentReceived(request, receipt) {
@@ -275,9 +245,14 @@ app.post('/api/register',
     } else cleanup(req.files);
 
     const hash = bcrypt.hashSync(password, 10);
+    const storedAssets = [];
+    let committed = false;
     try {
       if (role === 'driver') {
-        f.truckPhoto = await uploadTruckImage(req.files.truckPhoto[0]);
+        for (const [field, resourceType] of [['idPdf', 'raw'], ['passportPdf', 'raw'], ['truckPhoto', 'image']]) {
+          f[field] = await fileStorage.storeUpload(req.files[field][0], resourceType);
+          if (fileStorage.parseReference(f[field])) storedAssets.push(f[field]);
+        }
       }
       const create = transactional(async (tx) => {
         const { lastInsertRowid: id } = await tx.prepare('INSERT INTO users(name,email,phone,password_hash,role) VALUES(?,?,?,?,?)')
@@ -297,10 +272,20 @@ app.post('/api/register',
         return id;
       });
       const id = await create();
+      committed = true;
       const user = await db.prepare('SELECT * FROM users WHERE id=?').get(id);
       res.json({ token: sign(user), user: publicUser(user) });
     } catch (err) {
       cleanup(req.files);
+      if (!committed) {
+        await Promise.all(storedAssets.map((asset) =>
+          fileStorage.deleteAsset(asset).catch((cleanupError) => {
+            console.error('Cloudinary cleanup failed after registration error:', cleanupError.message);
+          })));
+      }
+      if (err.code === 'CLOUDINARY_NOT_CONFIGURED') {
+        return bad(res, 'Driver file storage is not configured. Contact support.', 503);
+      }
       next(err);
     }
   });
@@ -778,22 +763,14 @@ app.post('/api/admin/drivers/:id/approve', admin, async (req, res) => {
 app.get('/api/admin/drivers/:id/truck-photo', admin, async (req, res) => {
   const driver = await db.prepare('SELECT truck_photo FROM drivers WHERE user_id=?').get(req.params.id);
   if (!driver) return bad(res, 'Driver not found', 404);
-  if (driver.truck_photo.startsWith('cloudinary:')) {
-    return res.redirect(cloudinary.url(driver.truck_photo.slice('cloudinary:'.length), {
-      resource_type: 'image', type: 'authenticated', secure: true, sign_url: true,
-    }));
-  }
+  const remoteUrl = fileStorage.downloadUrl(driver.truck_photo);
+  if (remoteUrl) return res.redirect(remoteUrl);
   return res.sendFile(path.join(UPLOADS, path.basename(driver.truck_photo)));
 });
 app.get('/api/admin/files/:name', admin, async (req, res, next) => {
   const rawName = String(req.params.name);
-  if (rawName.startsWith('cloudinary:')) {
-    const publicId = rawName.slice('cloudinary:'.length);
-    return res.redirect(cloudinary.url(publicId, {
-      resource_type: 'image', type: 'authenticated', secure: true, sign_url: true,
-      expires_at: Math.floor(Date.now() / 1000) + 60,
-    }));
-  }
+  const remoteUrl = fileStorage.downloadUrl(rawName);
+  if (remoteUrl) return res.redirect(remoteUrl);
   const name = path.basename(rawName);
   res.sendFile(path.join(UPLOADS, name), (err) => { if (err) next(err); });
 });
