@@ -689,14 +689,89 @@ app.post('/api/requests/:id/complete', auth('driver'), async (req, res) => {
 });
 
 /* -------------------------------- admin -------------------------------- */
+const ADMIN_SESSION_TTL = 8 * 60 * 60 * 1000;
+const adminCookie = 'admin_session';
+function safeAdminKey(candidate) {
+  const expected = Buffer.from(process.env.ADMIN_KEY || '');
+  const received = Buffer.from(candidate || '');
+  return expected.length > 0 && expected.length === received.length && crypto2.timingSafeEqual(expected, received);
+}
+function validAdminSession(req) {
+  const cookie = (req.headers.cookie || '').split(';').map((part) => part.trim())
+    .find((part) => part.startsWith(`${adminCookie}=`));
+  if (!cookie) return false;
+  const [timestampText, signature] = cookie.slice(adminCookie.length + 1).split('.');
+  const timestamp = Number(timestampText);
+  if (!Number.isSafeInteger(timestamp) || Date.now() - timestamp < 0 || Date.now() - timestamp > ADMIN_SESSION_TTL) return false;
+  const expected = crypto2.createHmac('sha256', process.env.ADMIN_KEY || '').update(timestampText).digest('hex');
+  const expectedBytes = Buffer.from(expected);
+  const signatureBytes = Buffer.from(signature || '');
+  return expectedBytes.length === signatureBytes.length && crypto2.timingSafeEqual(expectedBytes, signatureBytes);
+}
+app.post('/api/admin/session', (req, res) => {
+  if (!safeAdminKey(req.body && req.body.key)) return bad(res, 'Unauthorized', 401);
+  const timestamp = String(Date.now());
+  const signature = crypto2.createHmac('sha256', process.env.ADMIN_KEY).update(timestamp).digest('hex');
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${adminCookie}=${timestamp}.${signature}; Max-Age=${ADMIN_SESSION_TTL / 1000}; HttpOnly; SameSite=Strict; Path=/${secure}`);
+  res.json({ ok: true });
+});
+app.delete('/api/admin/session', (req, res) => {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${adminCookie}=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/${secure}`);
+  res.json({ ok: true });
+});
 const admin = (req, res, next) =>
-  process.env.ADMIN_KEY && req.get('x-admin-key') === process.env.ADMIN_KEY ? next() : bad(res, 'Unauthorized', 401);
+  safeAdminKey(req.get('x-admin-key')) || validAdminSession(req) ? next() : bad(res, 'Unauthorized', 401);
+app.get('/api/admin/session', admin, (req, res) => res.json({ ok: true }));
+app.get('/api/admin/overview', admin, async (req, res) => {
+  const [accounts, trips, finances] = await Promise.all([
+    db.prepare(`SELECT
+      COUNT(*) AS users,
+      SUM(CASE WHEN role='user' THEN 1 ELSE 0 END) AS customers,
+      SUM(CASE WHEN role='driver' THEN 1 ELSE 0 END) AS drivers
+      FROM users`).get(),
+    db.prepare(`SELECT
+      SUM(CASE WHEN status IN ('pending','accepted','picked_up') THEN 1 ELSE 0 END) AS active_trips,
+      SUM(CASE WHEN payment_status='paid' THEN 1 ELSE 0 END) AS paid_trips
+      FROM requests`).get(),
+    db.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN payment_status='paid' THEN price ELSE 0 END),0) AS collected,
+      COALESCE(SUM(CASE WHEN payment_status='paid' AND status='completed' THEN commission_amount ELSE 0 END),0) AS commission,
+      COALESCE(SUM(CASE WHEN payment_status='paid' AND status='completed' AND settlement_status='payable' THEN driver_amount ELSE 0 END),0) AS driver_payable
+      FROM requests`).get(),
+  ]);
+  const pending = await db.prepare('SELECT COUNT(*) AS count FROM drivers WHERE verified=0').get();
+  res.json({
+    users: Number(accounts.users || 0),
+    customers: Number(accounts.customers || 0),
+    drivers: Number(accounts.drivers || 0),
+    pendingDrivers: Number(pending.count || 0),
+    activeTrips: Number(trips.active_trips || 0),
+    paidTrips: Number(trips.paid_trips || 0),
+    collected: Number(finances.collected || 0),
+    commission: Number(finances.commission || 0),
+    driverPayable: Number(finances.driver_payable || 0),
+  });
+});
+app.get('/api/admin/users', admin, async (req, res) => res.json(await db.prepare(
+  `SELECT id,name,email,phone,role,created_at FROM users ORDER BY id DESC LIMIT 200`).all()));
+app.get('/api/admin/requests', admin, async (req, res) => res.json(await db.prepare(
+  `SELECT r.id,r.status,r.payment_status,r.payment_method,r.price,r.distance_km,r.truck_type,r.item,
+    r.pickup_addr,r.dest_addr,r.commission_percent,r.commission_amount,r.driver_amount,
+    r.settlement_status,r.created_at,u.name AS customer_name,u.phone AS customer_phone,
+    d.name AS driver_name,d.phone AS driver_phone
+   FROM requests r
+   JOIN users u ON u.id=r.user_id
+   LEFT JOIN users d ON d.id=r.driver_id
+   ORDER BY r.id DESC LIMIT 200`).all()));
 app.get('/api/admin/settings', admin, async (req, res) => {
   res.json({ commissionPercent: await getCommissionPercent(), truckTypes: await getTruckTypes() });
 });
 app.put('/api/admin/settings', admin, async (req, res) => {
-  const commissionPercent = Number(req.body.commissionPercent);
-  const incoming = req.body.truckTypes;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const commissionPercent = Number(body.commissionPercent);
+  const incoming = body.truckTypes;
   if (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100) {
     return bad(res, 'Commission must be between 0 and 100 percent');
   }
@@ -705,7 +780,7 @@ app.put('/api/admin/settings', admin, async (req, res) => {
   }
   const pricing = {};
   for (const truck of TRUCK_TYPES) {
-    const updated = incoming.find((item) => item.id === truck.id);
+    const updated = incoming.find((item) => item && item.id === truck.id);
     if (!updated || !Number.isInteger(Number(updated.base)) || Number(updated.base) < 0 ||
         !Number.isInteger(Number(updated.perKm)) || Number(updated.perKm) < 1) {
       return bad(res, `Enter valid base and per-km prices for ${truck.label}`);
@@ -754,7 +829,8 @@ app.post('/api/admin/settlements/:id/paid', admin, async (req, res) => {
   res.json({ ok: true });
 });
 app.get('/api/admin/drivers', admin, async (req, res) => res.json(await db.prepare(
-  `SELECT u.id,u.name,u.email,u.phone,d.truck_reg,d.truck_type,d.verified,d.id_pdf,d.passport_pdf,d.truck_photo
+  `SELECT u.id,u.name,u.email,u.phone,u.created_at,d.truck_reg,d.truck_type,d.verified,d.availability,
+    d.id_pdf,d.passport_pdf,d.truck_photo
    FROM users u JOIN drivers d ON d.user_id=u.id ORDER BY u.id DESC`).all()));
 app.post('/api/admin/drivers/:id/approve', admin, async (req, res) => {
   await db.prepare('UPDATE drivers SET verified=1 WHERE user_id=?').run(req.params.id);

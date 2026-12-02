@@ -85,7 +85,7 @@ Configure either or both payment providers in `server/.env`:
 
 Successful collections settle to the merchant account configured with the provider. The app does not custody funds or automatically transfer between accounts: it records a trip's commission and driver payable amount using the percentage configured at booking time. After delivery, an admin manually pays the driver by bank or M-Pesa and records the transfer reference on the Admin page. A paid but not-yet-delivered trip remains held in the admin settlement list.
 
-The Admin page is at `/admin.html`. Sign in with `ADMIN_KEY` (kept in page memory, not browser storage), set the commission percentage and base/per-km prices for each truck type, and record post-delivery payouts. Price and commission changes apply to new requests only. Keep `ADMIN_KEY` private; anyone who has it can access the admin APIs.
+The Admin dashboard is at `/admin.html`. Sign in with `ADMIN_KEY` from Render's environment settings. It covers overview metrics, driver review and private document links, trip/payment status, customer and driver accounts, commission and per-truck pricing, and post-delivery payout records. Price and commission changes apply to new requests only. The admin session expires after eight hours; keep `ADMIN_KEY` private.
 
 ## Forgot / change password
 
