@@ -162,6 +162,16 @@ if (usePg) {
     UNIQUE (request_id, driver_id)
   );
 
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL CHECK (platform IN ('web','expo')),
+    subscription_key TEXT NOT NULL,
+    subscription_json TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (platform, subscription_key)
+  );
+
   CREATE TABLE IF NOT EXISTS platform_settings (
     setting_key TEXT PRIMARY KEY,
     setting_value TEXT NOT NULL
@@ -270,6 +280,16 @@ if (usePg) {
     driver_id INTEGER NOT NULL REFERENCES users(id),
     status TEXT DEFAULT 'pending',
     UNIQUE (request_id, driver_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL CHECK (platform IN ('web','expo')),
+    subscription_key TEXT NOT NULL,
+    subscription_json TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (platform, subscription_key)
   );
 
   CREATE TABLE IF NOT EXISTS platform_settings (

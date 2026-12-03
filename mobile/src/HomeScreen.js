@@ -10,7 +10,7 @@ const USER_TEXT = {
   picked_up: 'Your items are on the truck and heading to the destination.',
 };
 
-export default function HomeScreen({ session, focus, summary, avail, onAvail, goTab, onLogout }) {
+export default function HomeScreen({ session, focus, summary, avail, onAvail, goTab, onLogout, onEnablePush, pushEnabled }) {
   const isDriver = session.user.role === 'driver';
   const [done, setDone] = useState(0);
   const [total, setTotal] = useState(0);
@@ -36,6 +36,8 @@ export default function HomeScreen({ session, focus, summary, avail, onAvail, go
         <View><Text style={s.muted}>{isDriver ? 'Driver' : 'Customer'}</Text><Text style={s.h1}>Hello, {first}</Text></View>
         <TouchableOpacity onPress={onLogout} style={h.logout}><Icon name="logout" size={20} color={C.muted} /></TouchableOpacity>
       </View>
+      <Btn icon="bell-outline" title={pushEnabled ? 'Notifications enabled' : 'Enable notifications'}
+        onPress={onEnablePush} disabled={pushEnabled} />
 
       {isDriver && (
         <View style={[s.card, { marginTop: 16 }]}>

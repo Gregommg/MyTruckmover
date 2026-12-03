@@ -37,6 +37,62 @@ window.addEventListener('beforeinstallprompt', (event) => {
   deferredInstallPrompt = event;
 });
 
+function decodeBase64Url(value) {
+  const padding = '='.repeat((4 - value.length % 4) % 4);
+  const raw = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (character) => character.charCodeAt(0));
+}
+
+async function registerWebPush(subscription) {
+  await api('/push-subscriptions', { method: 'POST', body: { platform: 'web', subscription: subscription.toJSON() } });
+  document.querySelectorAll('.enable-push').forEach((button) => {
+    button.textContent = 'Notifications on';
+    button.disabled = true;
+  });
+}
+
+async function setupWebPush() {
+  const buttons = [...document.querySelectorAll('.enable-push')];
+  if (!cfg.webPushPublicKey || !('Notification' in window) ||
+    !('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  await navigator.serviceWorker.register('/service-worker.js');
+  buttons.forEach((button) => {
+    button.classList.remove('hidden');
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const permission = await Notification.requestPermission();
+        if (permission !== 'granted') throw new Error('Allow notifications in browser settings to receive trip alerts.');
+        const registration = await navigator.serviceWorker.ready;
+        const subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: decodeBase64Url(cfg.webPushPublicKey),
+        });
+        await registerWebPush(subscription);
+        toast('Push notifications enabled.');
+      } catch (error) {
+        button.disabled = false;
+        toast(error.message, true);
+      }
+    };
+  });
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await registration.pushManager.getSubscription();
+  if (subscription) await registerWebPush(subscription);
+}
+
+async function unregisterWebPush() {
+  if (!('serviceWorker' in navigator)) return;
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await registration.pushManager.getSubscription();
+  if (!subscription) return;
+  try {
+    await api('/push-subscriptions', { method: 'DELETE', body: { platform: 'web', subscription: subscription.toJSON() } });
+  } finally {
+    await subscription.unsubscribe();
+  }
+}
+
 function openInstallPopup() {
   const popup = $('#installPopup');
   const message = $('#installMessage');
@@ -278,7 +334,12 @@ $('#authForm').onsubmit = async (e) => {
     $('#authSubmit').disabled = false;
   }
 };
-document.querySelectorAll('.logout').forEach((b) => (b.onclick = () => { localStorage.removeItem('tm_token'); location.reload(); }));
+document.querySelectorAll('.logout').forEach((button) => (button.onclick = async () => {
+  try { await unregisterWebPush(); }
+  catch (error) { console.error('Could not remove push subscription:', error.message); }
+  localStorage.removeItem('tm_token');
+  location.reload();
+}));
 
 /* in-app views: Home | Map | History */
 const VIEW_IDS = { Home: 'Home', Map: 'MapView', History: 'History' };
@@ -324,6 +385,7 @@ async function boot() {
     me = d.user; driverInfo = d.driver;
   } catch { localStorage.removeItem('tm_token'); token = null; return show('landing'); }
   APP = me.role;
+  setupWebPush().catch((error) => console.error('Could not restore web push subscription:', error.message));
   const paymentResult = new URLSearchParams(location.search).get('payment');
   if (paymentResult === 'pesapal') toast('Returned from checkout. Checking payment status…');
   if (paymentResult === 'cancelled') toast('Checkout was cancelled. You can try again.');

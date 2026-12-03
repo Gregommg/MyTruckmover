@@ -94,7 +94,7 @@ export default function AuthScreen({ onAuth, cfg, retryCfg, initialMode = 'login
         <Icon name="arrow-left" size={20} color={C.muted} /><Text style={{ color: C.muted, fontWeight: '600', marginLeft: 6 }}>Home</Text>
       </TouchableOpacity>
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-        <Image source={require('../assets/logo.png')} style={{ width: 34, height: 34, borderRadius: 6 }} /><Text style={{ fontSize: 28, fontWeight: '900', color: C.ink, marginLeft: 8 }}>MyTruckMovers</Text>
+        <Image source={require('../assets/icon.png')} style={{ width: 34, height: 34, borderRadius: 6 }} /><Text style={{ fontSize: 28, fontWeight: '900', color: C.ink, marginLeft: 8 }}>MyTruckMovers</Text>
       </View>
       <Text style={s.muted}>Request a truck. Drive a truck. Track it live.</Text>
 

@@ -12,7 +12,7 @@ const FEATURES = [
 export default function WelcomeScreen({ onGo }) {
   return (
     <ScrollView style={{ backgroundColor: C.ink }} contentContainerStyle={w.wrap}>
-      <View style={w.brand}><Image source={require('../assets/logo.png')} style={w.brandLogo} /><Text style={w.brandText}>MyTruckMovers</Text></View>
+      <View style={w.brand}><Image source={require('../assets/icon.png')} style={w.brandLogo} /><Text style={w.brandText}>MyTruckMovers</Text></View>
       <View style={w.art}><Image source={require('../assets/icon.png')} style={w.artLogo} /></View>
       <Text style={w.title}>Move anything.{'\n'}<Text style={{ color: C.brand }}>Track it live.</Text></Text>
       <Text style={w.lead}>Request a truck in seconds, see the price up front and follow your driver on the map to the destination.</Text>

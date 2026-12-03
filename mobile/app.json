@@ -5,6 +5,15 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon.png",
+          "color": "#106826"
+        }
+      ]
+    ],
     "icon": "./assets/icon.png",
     "backgroundColor": "#ffffff",
     "splash": {

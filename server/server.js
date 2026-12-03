@@ -17,6 +17,7 @@ const mpesa = require('./mpesa');
 const pesapal = require('./pesapal');
 const { sendMail } = require('./mailer');
 const crypto2 = require('crypto');
+const notifications = require('./notifications');
 const fileStorage = require('./file-storage');
 
 const PORT = +process.env.PORT || 4000;
@@ -48,6 +49,10 @@ const getReq = (id) => db.prepare('SELECT * FROM requests WHERE id=?').get(id);
 const getDriver = (id) => db.prepare('SELECT * FROM drivers WHERE user_id=?').get(id);
 const ACTIVE = "('pending','accepted','picked_up')";
 const DEFAULT_COMMISSION_PERCENT = 10;
+const notifyPush = (userId, title, body, url = '/') => {
+  notifications.sendPush(userId, { title, body, url })
+    .catch((error) => console.error('Push notification dispatch failed:', error.message));
+};
 
 async function getSetting(key) {
   const row = await db.prepare('SELECT setting_value FROM platform_settings WHERE setting_key=?').get(key);
@@ -70,7 +75,7 @@ async function getCommissionPercent() {
 }
 
 async function markPaymentReceived(request, receipt) {
-  await db.prepare(`UPDATE requests SET payment_status='paid', mpesa_receipt=?,
+  const transition = await db.prepare(`UPDATE requests SET payment_status='paid', mpesa_receipt=?,
     paid_at=CURRENT_TIMESTAMP,
     settlement_status=CASE WHEN status='completed' THEN 'payable' ELSE 'held' END
     WHERE id=? AND payment_status<>'paid'`).run(receipt || null, request.id);
@@ -78,6 +83,7 @@ async function markPaymentReceived(request, receipt) {
   io.to('u:' + request.user_id).emit('payment:updated', {
     requestId: request.id, status: fresh.payment_status, receipt: fresh.mpesa_receipt,
   });
+  if (transition.changes) notifyPush(request.user_id, 'Payment received', 'Your trip payment was confirmed.');
   return fresh;
 }
 
@@ -146,6 +152,7 @@ async function broadcastNew(r) {
       request: driverRequestView(r, km),
       notify: km != null && km <= radius,
     });
+    if (km != null && km <= radius) notifyPush(d.user_id, 'New truck request', 'A nearby request is available for your truck.');
   }
 }
 
@@ -316,8 +323,52 @@ app.get('/api/config', async (req, res, next) => {
       retryMinutes: RETRY_MS / 60000,
       mpesaEnabled: mpesa.configured(),
       pesapalEnabled: pesapal.configured(),
+      webPushPublicKey: notifications.webPushEnabled() ? process.env.VAPID_PUBLIC_KEY : null,
     });
   } catch (err) { next(err); }
+});
+
+app.post('/api/push-subscriptions', auth(), async (req, res) => {
+  const { platform, subscription } = req.body || {};
+  if (!['web', 'expo'].includes(platform) || !subscription || typeof subscription !== 'object') {
+    return bad(res, 'A valid web or Expo subscription is required.');
+  }
+
+  let value, key;
+  if (platform === 'web') {
+    if (!notifications.webPushEnabled()) return bad(res, 'Web Push is not configured on this server.', 503);
+    if (!notifications.validWebSubscription(subscription)) {
+      return bad(res, 'Invalid browser push subscription.');
+    }
+    value = JSON.stringify(subscription);
+    key = notifications.subscriptionKey(subscription.endpoint);
+  } else {
+    if (typeof subscription.token !== 'string' ||
+      !/^Expo(nent)?PushToken\[[A-Za-z0-9+/_=-]{10,512}\]$/.test(subscription.token)) {
+      return bad(res, 'Invalid Expo push token.');
+    }
+    value = JSON.stringify({ token: subscription.token });
+    key = notifications.subscriptionKey(subscription.token);
+  }
+
+  await db.prepare(`INSERT INTO push_subscriptions(user_id,platform,subscription_key,subscription_json)
+    VALUES(?,?,?,?) ON CONFLICT(platform,subscription_key)
+    DO UPDATE SET user_id=EXCLUDED.user_id, subscription_json=EXCLUDED.subscription_json`)
+    .run(req.user.id, platform, key, value);
+  res.json({ ok: true });
+});
+
+app.delete('/api/push-subscriptions', auth(), async (req, res) => {
+  const { platform, subscription } = req.body || {};
+  if (!['web', 'expo'].includes(platform) || !subscription || typeof subscription !== 'object') {
+    return bad(res, 'A valid web or Expo subscription is required.');
+  }
+  const identifier = platform === 'web' ? subscription.endpoint : subscription.token;
+  if (typeof identifier !== 'string') return bad(res, 'Invalid push subscription.');
+  const key = notifications.subscriptionKey(identifier);
+  await db.prepare('DELETE FROM push_subscriptions WHERE user_id=? AND platform=? AND subscription_key=?')
+    .run(req.user.id, platform, key);
+  res.json({ ok: true });
 });
 
 app.post('/api/account/change-password', auth(), async (req, res) => {
@@ -484,7 +535,8 @@ app.post('/api/requests/:id/pay/check', auth('user'), async (req, res) => {
       if (String(result.ResultCode) === '0') {
         await markPaymentReceived(r, null);
       } else if (result.ResultCode != null) {
-        await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(r.id);
+        const transition = await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(r.id);
+        if (transition.changes) notifyPush(r.user_id, 'Payment not completed', 'Your M-Pesa payment did not complete. Please try again.');
       }
     } else if (r.payment_method === 'pesapal' && r.pesapal_tracking_id) {
       await updatePesapalPayment(r, r.pesapal_tracking_id);
@@ -514,7 +566,8 @@ async function updatePesapalPayment(request, trackingId) {
   }
   if (['failed', 'reversed', 'invalid'].includes(providerStatus) ||
       [0, 2, 3].includes(Number(result.status_code))) {
-    await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(request.id);
+    const transition = await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(request.id);
+    if (transition.changes) notifyPush(request.user_id, 'Payment not completed', 'Your trip payment did not complete. Please try again.');
   }
   return getReq(request.id);
 }
@@ -555,7 +608,8 @@ app.post('/api/payments/callback/:secret', async (req, res) => {
         await markPaymentReceived(r, get('MpesaReceiptNumber'));
       }
     } else {
-      await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(r.id);
+      const transition = await db.prepare("UPDATE requests SET payment_status='failed' WHERE id=? AND payment_status='pending'").run(r.id);
+      if (transition.changes) notifyPush(r.user_id, 'Payment not completed', 'Your M-Pesa payment did not complete. Please try again.');
     }
   }
   res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
@@ -572,6 +626,8 @@ app.post('/api/requests/:id/offers/:offerId/accept', auth('user'), async (req, r
   if (!await assign(r.id, offer.driver_id)) return bad(res, 'This request is no longer open', 409);
   io.to('drivers').emit('request:removed', { id: r.id });
   await pushRequest(r.id);
+  notifyPush(r.user_id, 'Driver accepted your request', 'Your driver is on the way to the pickup point.');
+  notifyPush(offer.driver_id, 'Job assigned', 'A customer accepted your application.');
   res.json({ ok: true });
 });
 
@@ -587,6 +643,7 @@ app.post('/api/requests/:id/cancel', auth(), async (req, res) => {
   if (r.driver_id) await db.prepare("UPDATE drivers SET availability='empty' WHERE user_id=?").run(r.driver_id);
   io.to('drivers').emit('request:removed', { id: r.id });
   await pushRequest(r.id);
+  if (r.driver_id) notifyPush(r.driver_id, 'Job cancelled', 'The customer cancelled this trip.');
   res.json({ ok: true });
 });
 
@@ -639,11 +696,14 @@ app.post('/api/requests/:id/accept', auth('driver'), async (req, res) => {
     if (!await assign(r.id, req.user.id)) return bad(res, 'Another driver got this job first', 409);
     io.to('drivers').emit('request:removed', { id: r.id });
     await pushRequest(r.id);
+    notifyPush(r.user_id, 'Driver accepted your request', 'Your driver is on the way to the pickup point.');
+    notifyPush(req.user.id, 'Job assigned', 'You accepted a nearby truck request.');
     return res.json({ mode: 'accepted' });
   }
   await db.prepare('INSERT INTO offers(request_id,driver_id) VALUES(?,?) ON CONFLICT (request_id, driver_id) DO NOTHING').run(r.id, req.user.id);
   await pushRequest(r.id); // customer sees the new application + live location
   io.to('u:' + r.user_id).emit('offer:new', { requestId: r.id });
+  notifyPush(r.user_id, 'Driver applied for your request', 'Review the new driver application in your trip.');
   res.json({ mode: 'applied' });
 });
 
@@ -660,6 +720,12 @@ function step(from, to) {
         .run(to, r.id, req.user.id, from);
     if (!updated.changes) return bad(res, 'Job status changed. Refresh and try again.', 409);
     await pushRequest(r.id);
+    const message = to === 'picked_up'
+      ? ['Pickup confirmed', 'Your items have been picked up and are on the way.']
+      : ['Delivery completed', 'Your trip has been delivered.'];
+    notifyPush(r.user_id, message[0], message[1]);
+    notifyPush(req.user.id, to === 'picked_up' ? 'Pickup confirmed' : 'Job completed',
+      to === 'picked_up' ? 'Continue to the delivery destination.' : 'The job is complete. Thank you.');
     res.json({ ok: true });
   };
 }
