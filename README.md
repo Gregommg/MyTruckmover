@@ -91,7 +91,8 @@ The Admin dashboard is at `/admin.html`. Sign in with `ADMIN_KEY` from Render's 
 
 - **Change password** (logged in): Home page → *Change password*. Calls `POST /api/account/change-password` with the current and new password.
 - **Forgot password** (logged out): *Forgot password?* on the login screen → enter your email → a 6-digit code is emailed → enter the code and a new password. Codes expire after 15 minutes and can only be used once.
-- Emailing needs SMTP. Set in `server/.env`:
+- Resend is the default (`MAIL_PROVIDER=resend`). Verify your sender domain and set `RESEND_API_KEY` and `MAIL_FROM` in Render (or `server/.env`). `MAIL_FROM` must use an address on the verified domain. SMTP settings are ignored unless `MAIL_PROVIDER=smtp` is explicitly selected; a missing Resend key does not silently switch to SMTP.
+- To explicitly use SMTP instead, set `MAIL_PROVIDER=smtp` in `server/.env`:
   ```
   SMTP_HOST=smtp.yourprovider.com
   SMTP_PORT=587
@@ -100,7 +101,7 @@ The Admin dashboard is at `/admin.html`. Sign in with `ADMIN_KEY` from Render's 
   MAIL_FROM=MyTruckMovers <no-reply@yourdomain.com>
   ```
   Any standard SMTP provider works (Gmail with an app password, SendGrid, Mailgun, Amazon SES, etc.).
-- **Without SMTP configured**, the app still works end-to-end for development: instead of emailing, the reset code is printed to the server console (`[mail] ... would send to ...`) so you can copy it into the app manually. Nothing is ever exposed to the browser/app directly.
+- **Without a mail provider configured**, development logs the reset code to the server console for testing. Production logs delivery failures; it never exposes the code in the API response.
 
 ## Push notifications
 
@@ -144,7 +145,7 @@ To change the wordmark or colors, edit `assets/gen_logo.py` and re-run it (`pip 
 Core: `PORT`, `JWT_SECRET`, `NEARBY_KM`, `RETRY_MINUTES`, `MAX_RETRIES`, `ADMIN_KEY`, `REQUIRE_APPROVAL`, `ROUTING_URL`.
 Storage: `DATABASE_URL` (Neon/PostgreSQL; if blank, SQLite uses `DB_PATH`), `UPLOADS_DIR`, and Cloudinary credentials for private truck images and driver PDFs.
 Payments: M-Pesa `MPESA_*` variables, PesaPal `PESAPAL_*` variables, and `APP_BASE_URL`.
-Email: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`.
+Email: `MAIL_PROVIDER`, `RESEND_API_KEY`, `MAIL_FROM`; optional SMTP settings are used only when `MAIL_PROVIDER=smtp`.
 
 ### Approving drivers (optional)
 Set `REQUIRE_APPROVAL=true`. New drivers can't go online until approved:

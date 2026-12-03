@@ -390,11 +390,17 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     const last = forgotThrottle.get(email) || 0;
     if (Date.now() - last < 60000) return res.json(generic);
     forgotThrottle.set(email, Date.now());
-    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const code = String(crypto2.randomInt(100000, 1000000));
     const hash = crypto2.createHash('sha256').update(code).digest('hex');
     await db.prepare('UPDATE users SET reset_code_hash=?, reset_expires=? WHERE id=?').run(hash, Date.now() + 15 * 60 * 1000, u.id);
-    sendMail({ to: u.email, subject: 'Your MyTruckMovers password reset code',
-      text: `Your password reset code is ${code}. It expires in 15 minutes.\n\nIf you didn't request this, you can ignore this email.` }).catch(() => {});
+    try {
+      await sendMail({ to: u.email, subject: 'Your MyTruckMovers password reset code',
+        text: `Your password reset code is ${code}. It expires in 15 minutes.\n\nIf you didn't request this, you can ignore this email.` });
+    } catch (error) {
+      await db.prepare('UPDATE users SET reset_code_hash=NULL, reset_expires=NULL WHERE id=?').run(u.id);
+      forgotThrottle.delete(email);
+      console.error('Password-reset email delivery failed:', error.message);
+    }
   }
   res.json(generic);
 });
