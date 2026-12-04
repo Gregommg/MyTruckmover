@@ -22,7 +22,7 @@ cp .env.example .env      # Windows: copy .env.example .env
 npm start
 ```
 
-At minimum, set `JWT_SECRET` and `ADMIN_KEY` in `.env` to your own random values. M-Pesa and email are optional — see below — the app runs fine without them (payments and emailed reset codes are simply disabled/logged).
+At minimum, set `JWT_SECRET` and `ADMIN_KEY` in `.env` to your own random values. M-Pesa and email are optional — see below — the app runs fine without them.
 
 Open http://localhost:4000. Register one **Customer** and one **Driver** (use two browsers or a private window).
 
@@ -85,14 +85,19 @@ Configure either or both payment providers in `server/.env`:
 
 Successful collections settle to the merchant account configured with the provider. The app does not custody funds or automatically transfer between accounts: it records a trip's commission and driver payable amount using the percentage configured at booking time. After delivery, an admin manually pays the driver by bank or M-Pesa and records the transfer reference on the Admin page. A paid but not-yet-delivered trip remains held in the admin settlement list.
 
-The Admin dashboard is at `/admin.html`. Sign in with `ADMIN_KEY` from Render's environment settings. It covers overview metrics, driver review and private document links, trip/payment status, customer and driver accounts, commission and per-truck pricing, and post-delivery payout records. Price and commission changes apply to new requests only. The admin session expires after eight hours; keep `ADMIN_KEY` private.
+The Admin dashboard is at `/admin.html`. Sign in with `ADMIN_KEY` from Render's environment settings. It covers overview metrics, driver review and private document links, trip/payment status, customer and driver accounts, commission and per-truck pricing, and driver payouts. Price and commission changes apply to new requests only. The admin session expires after eight hours; keep `ADMIN_KEY` private.
+
+### Automatic driver payouts
+Driver payouts use Safaricom Daraja B2C. Set `MPESA_B2C_INITIATOR_NAME`, `MPESA_B2C_SECURITY_CREDENTIAL`, `MPESA_B2C_SHORTCODE`, and a random `MPESA_B2C_CALLBACK_SECRET` (at least 32 characters) in Render. The B2C product must be enabled for the Daraja app, and the sender shortcode must be funded and approved for production disbursements. These are private settings; never put the security credential or consumer secret in source control.
+
+After both customer payment is verified (M-Pesa or PesaPal) and the driver marks the trip delivered, the server sends the snapshotted driver share to the driver's registered phone using B2C. The commission remains with the platform's collection merchant account; the B2C shortcode must separately have funds available for the transfer. Callback URLs are generated from `APP_BASE_URL` and `MPESA_B2C_CALLBACK_SECRET`. An ambiguous provider timeout is marked for reconciliation rather than retried automatically, to avoid duplicate transfers. Pre-existing trips are not auto-paid on deployment; review them in the dashboard before manually initiating any payout.
 
 ## Forgot / change password
 
 - **Change password** (logged in): Home page → *Change password*. Calls `POST /api/account/change-password` with the current and new password.
 - **Forgot password** (logged out): *Forgot password?* on the login screen → enter your email → a 6-digit code is emailed → enter the code and a new password. Codes expire after 15 minutes and can only be used once.
-- Resend is the default (`MAIL_PROVIDER=resend`). Verify your sender domain and set `RESEND_API_KEY` and `MAIL_FROM` in Render (or `server/.env`). `MAIL_FROM` must use an address on the verified domain. SMTP settings are ignored unless `MAIL_PROVIDER=smtp` is explicitly selected; a missing Resend key does not silently switch to SMTP.
-- To explicitly use SMTP instead, set `MAIL_PROVIDER=smtp` in `server/.env`:
+- Resend is the default (`MAIL_PROVIDER=resend`). Verify your sender domain and set `RESEND_API_KEY` and `MAIL_FROM` in Render (or `server/.env`). `MAIL_FROM` must use an address on the verified domain, for example `MyTruckMovers <notifications@yourdomain.com>`. SMTP settings are ignored unless `MAIL_PROVIDER=smtp` is explicitly selected; a missing Resend key does not silently switch to SMTP.
+- To explicitly use SMTP instead, set `MAIL_PROVIDER=smtp` in `server/.env` or Render:
   ```
   SMTP_HOST=smtp.yourprovider.com
   SMTP_PORT=587
@@ -108,6 +113,7 @@ The Admin dashboard is at `/admin.html`. Sign in with `ADMIN_KEY` from Render's 
 - In the web app, log in and choose **Enable notifications**. Web Push requires HTTPS and a VAPID pair; generate one with `npx web-push generate-vapid-keys` and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` in Render.
 - In the mobile app, log in and choose **Enable notifications** on Home. Push requires a physical device, an EAS project ID (`npx eas init` from `mobile/`), and Android FCM/iOS APNs credentials configured in EAS before building. `EXPO_ACCESS_TOKEN` is optional.
 - Push alerts cover new nearby driver requests, applications and assignments, payment results, trip cancellation, pickup, and delivery. A user must opt in separately on each browser/device.
+
 ## Logo and app icon
 
 The truck-with-wordmark logo is generated by `assets/gen_logo.py` (Python + Pillow) — plain code drawing shapes and text, no external image service involved. Pre-rendered copies are already in place:
@@ -145,7 +151,7 @@ To change the wordmark or colors, edit `assets/gen_logo.py` and re-run it (`pip 
 Core: `PORT`, `JWT_SECRET`, `NEARBY_KM`, `RETRY_MINUTES`, `MAX_RETRIES`, `ADMIN_KEY`, `REQUIRE_APPROVAL`, `ROUTING_URL`.
 Storage: `DATABASE_URL` (Neon/PostgreSQL; if blank, SQLite uses `DB_PATH`), `UPLOADS_DIR`, and Cloudinary credentials for private truck images and driver PDFs.
 Payments: M-Pesa `MPESA_*` variables, PesaPal `PESAPAL_*` variables, and `APP_BASE_URL`.
-Email: `MAIL_PROVIDER`, `RESEND_API_KEY`, `MAIL_FROM`; optional SMTP settings are used only when `MAIL_PROVIDER=smtp`.
+Email: `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`.
 
 ### Approving drivers (optional)
 Set `REQUIRE_APPROVAL=true`. New drivers can't go online until approved:

@@ -150,6 +150,14 @@ if (usePg) {
     settlement_status TEXT DEFAULT 'unpaid',
     settled_at TIMESTAMPTZ,
     settlement_reference TEXT,
+    driver_payout_status TEXT DEFAULT 'not_due',
+    driver_payout_phone TEXT,
+    driver_payout_conversation_id TEXT,
+    driver_payout_originator_conversation_id TEXT,
+    driver_payout_receipt TEXT,
+    driver_payout_failure TEXT,
+    driver_payout_requested_at TIMESTAMPTZ,
+    driver_payout_completed_at TIMESTAMPTZ,
     paid_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT NOW()
   );
@@ -194,10 +202,23 @@ if (usePg) {
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS settlement_status TEXT DEFAULT 'unpaid';
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS settled_at TIMESTAMPTZ;
   ALTER TABLE requests ADD COLUMN IF NOT EXISTS settlement_reference TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_status TEXT DEFAULT 'legacy';
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_phone TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_conversation_id TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_originator_conversation_id TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_receipt TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_failure TEXT;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_requested_at TIMESTAMPTZ;
+  ALTER TABLE requests ADD COLUMN IF NOT EXISTS driver_payout_completed_at TIMESTAMPTZ;
+  ALTER TABLE requests ALTER COLUMN driver_payout_status SET DEFAULT 'not_due';
+  CREATE INDEX IF NOT EXISTS requests_driver_payout_conversation_idx
+    ON requests(driver_payout_conversation_id);
   UPDATE requests SET driver_amount=price,
     settlement_status=CASE WHEN payment_status='paid' AND status='completed' THEN 'payable'
       WHEN payment_status='paid' THEN 'held' ELSE 'unpaid' END
     WHERE driver_amount=0 AND commission_amount=0 AND commission_percent=0 AND price>0;
+  UPDATE requests SET driver_payout_status='paid', driver_payout_receipt=settlement_reference
+    WHERE driver_payout_status='legacy' AND settlement_status='paid';
   `;
 
   db.isPostgres = true;
@@ -270,6 +291,14 @@ if (usePg) {
     settlement_status TEXT DEFAULT 'unpaid',
     settled_at TEXT,
     settlement_reference TEXT,
+    driver_payout_status TEXT DEFAULT 'not_due',
+    driver_payout_phone TEXT,
+    driver_payout_conversation_id TEXT,
+    driver_payout_originator_conversation_id TEXT,
+    driver_payout_receipt TEXT,
+    driver_payout_failure TEXT,
+    driver_payout_requested_at TEXT,
+    driver_payout_completed_at TEXT,
     paid_at TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
@@ -314,7 +343,19 @@ if (usePg) {
   addColumn('requests', "settlement_status TEXT DEFAULT 'unpaid'");
   addColumn('requests', 'settled_at TEXT');
   addColumn('requests', 'settlement_reference TEXT');
+  addColumn('requests', "driver_payout_status TEXT DEFAULT 'legacy'");
+  addColumn('requests', 'driver_payout_phone TEXT');
+  addColumn('requests', 'driver_payout_conversation_id TEXT');
+  addColumn('requests', 'driver_payout_originator_conversation_id TEXT');
+  addColumn('requests', 'driver_payout_receipt TEXT');
+  addColumn('requests', 'driver_payout_failure TEXT');
+  addColumn('requests', 'driver_payout_requested_at TEXT');
+  addColumn('requests', 'driver_payout_completed_at TEXT');
   addColumn('requests', 'paid_at TEXT');
+  db.exec(`CREATE INDEX IF NOT EXISTS requests_driver_payout_conversation_idx
+    ON requests(driver_payout_conversation_id)`);
+  db.exec(`UPDATE requests SET driver_payout_status='paid', driver_payout_receipt=settlement_reference
+    WHERE driver_payout_status='legacy' AND settlement_status='paid'`);
   db.exec(`UPDATE requests SET driver_amount=price,
     settlement_status=CASE WHEN payment_status='paid' AND status='completed' THEN 'payable'
       WHEN payment_status='paid' THEN 'held' ELSE 'unpaid' END
